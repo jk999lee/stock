@@ -1,11 +1,17 @@
 # -*- coding: utf-8 -*-
-"""GitHub Actions 构建：一次取全量日K，算出最近 HIST_DAYS 个交易日的选股结果。
+"""模型1 每日构建（GitHub Actions / 本地均可）
+
+能力：
+1. 流动性池可切换：前1000（默认）/ 不限制（全A股）。两套结果一次构建都算好，页面即时切换。
+2. 自选股单票打分：代码 / 名称 / 拼音首字母都能查，覆盖全市场，与池子同一套规则。
+3. 大盘择时：读上证指数年线状态，给出市场结构与建议仓位（讲义里的牛市满仓、熊市半仓）。
+4. 历史回看：默认池保留最近 HIST_DAYS 个交易日快照（不限制池只出当天）。
+
 产物：
-  dist/index.html                当天（内嵌数据，双击可直接看）
-  dist/data/bars.json            全量日K（切历史时懒加载）
-  dist/data/hist/YYYYMMDD.json   历史日结果（轻量）
-  dist/data/dates.json           可选日期列表
-不落库、不留历史原始数据，每次跑都现算。
+  dist/index.html                  当天默认池（内嵌数据，双击可看）
+  dist/data/all_YYYYMMDD.json      全市场当天结果（不限制池 + 自选股索引）
+  dist/data/bars.json              默认池日K（历史回看时懒加载）
+  dist/data/hist/YYYYMMDD.json     默认池历史日结果
 """
 import json, os, sys, time, traceback
 from datetime import datetime, timedelta
@@ -20,29 +26,62 @@ import scanner as S
 import fundamentals as F
 from score_v2 import score_v2
 
-N = int(sys.argv[1]) if len(sys.argv) > 1 else 300
-HIST_DAYS = int(os.environ.get("HIST_DAYS", 20))
-BARS = 250          # 当天内嵌的K线根数
-HIST_BARS = 400     # 历史懒加载的K线根数
+POOL_DEFAULT = int(os.environ.get("POOL_DEFAULT", 1000))   # 默认流动性池
+HIST_DAYS = int(os.environ.get("HIST_DAYS", 20))           # 默认池回看天数
+WORKERS = int(os.environ.get("WORKERS", 16))               # 取K线并发
+BARS_EMBED = 250                                           # 当天内嵌K线根数
+EMBED_ROWS = int(os.environ.get("EMBED_ROWS", 300))          # 只给总分前N名内嵌K线，其余懒加载
+BARS_HIST = 260                                            # 历史懒加载K线根数
+LIMIT = int(os.environ.get("TEST_LIMIT", 0))               # 本地自测限样本，0=不限
 DIST = ROOT / "dist"
-DISC_LAG = 45       # 财报披露滞后天数（近似）
+DISC_LAG = 45
 
-FINA_KEYS = ("报告期", "营收", "净利", "营收同比", "净利同比", "ROE", "毛利率",
+FINA_KEYS = ("报告期", "营收", "净利", "营收同比", "净利同比", "扣非同比", "ROE", "毛利率",
              "净利率", "负债率", "现金含量")
+
+# GB2312 首字节区间 → 拼音首字母（常用字近似表，选股搜索够用）
+PY_RANGES = [
+    ("A", 0xB0A1, 0xB0C4), ("B", 0xB0C5, 0xB2C0), ("C", 0xB2C1, 0xB4ED),
+    ("D", 0xB4EE, 0xB6E9), ("E", 0xB6EA, 0xB7A1), ("F", 0xB7A2, 0xB8C0),
+    ("G", 0xB8C1, 0xB9FD), ("H", 0xB9FE, 0xBBF6), ("J", 0xBBF7, 0xBFA5),
+    ("K", 0xBFA6, 0xC0AB), ("L", 0xC0AC, 0xC2E7), ("M", 0xC2E8, 0xC4C2),
+    ("N", 0xC4C3, 0xC5B5), ("O", 0xC5B6, 0xC5BD), ("P", 0xC5BE, 0xC6D9),
+    ("Q", 0xC6DA, 0xC8BA), ("R", 0xC8BB, 0xC8F5), ("S", 0xC8F6, 0xCBF9),
+    ("T", 0xCBFA, 0xCDD9), ("W", 0xCDDA, 0xCEF3), ("X", 0xCEF4, 0xD1B8),
+    ("Y", 0xD1B9, 0xD4D0), ("Z", 0xD4D1, 0xD7F9),
+]
+
+
+def abbr(name):
+    """中文名转拼音首字母，非汉字原样保留"""
+    out = []
+    for ch in str(name):
+        if ch.isascii():
+            out.append(ch.upper())
+            continue
+        try:
+            b = ch.encode("gb2312")
+        except Exception:
+            continue
+        if len(b) != 2:
+            continue
+        code = b[0] * 256 + b[1]
+        for letter, lo, hi in PY_RANGES:
+            if lo <= code <= hi:
+                out.append(letter)
+                break
+    return "".join(out)
 
 
 def pack(bars):
-    out = []
-    for rec in bars:
-        out.append([int(rec["day"].replace("-", "")),
-                    round(float(rec["open"]), 2), round(float(rec["high"]), 2),
-                    round(float(rec["low"]), 2), round(float(rec["close"]), 2),
-                    round(float(rec["volume"]) / 1e4, 1)])
-    return out
+    return [[int(rec["day"].replace("-", "")),
+             round(float(rec["open"]), 2), round(float(rec["high"]), 2),
+             round(float(rec["low"]), 2), round(float(rec["close"]), 2),
+             round(float(rec["volume"]) / 1e4, 1)] for rec in bars]
 
 
-def score_row(sym, meta, sub, fina):
-    r = S.analyse(sub)
+def score_row(sym, meta, df, fina):
+    r = S.analyse(df)
     if not r:
         return None
     r["symbol"], r["code"], r["name"] = sym, meta.get("code"), meta.get("name")
@@ -54,11 +93,11 @@ def score_row(sym, meta, sub, fina):
     r["总分"], r["分项"], r["信号"], r["否决"] = sc["总分"], sc["分项"], sc["信号"], sc["否决"]
     row = SV.to_row(r)
     row["基本面"] = sc["分项"].get("基本面")
+    row["扣非同比"] = fina.get("扣非同比")
     return row
 
 
 def fina_at(periods, code, asof_day):
-    """asof 当天能看到的最近一期财报（报告日 + 披露滞后 <= asof），避免前视偏差"""
     cut = (datetime.strptime(str(asof_day), "%Y%m%d") - timedelta(days=DISC_LAG)).strftime("%Y%m%d")
     for p in periods.get(code, []):
         if p.get("_rd", "") <= cut:
@@ -66,73 +105,109 @@ def fina_at(periods, code, asof_day):
     return {}
 
 
-def main():
-    tg = SV.get_targets(N)
-    print(f"目标 {len(tg)} 只", flush=True)
-    codes = [t["symbol"][2:] for t in tg]
-    fmap = F.fetch_many(codes)
-    periods = F.fetch_periods(codes)
-    print("财务就绪，取日K…", flush=True)
-
-    dfmap = {}
-    def load(t):
-        try:
-            return t["symbol"], SV.cached_kline(t["symbol"]).copy()
-        except Exception:
-            return t["symbol"], None
-    with ThreadPoolExecutor(max_workers=10) as ex:
-        for sym, df in ex.map(load, tg):
-            if df is not None and len(df) >= 260:
-                dfmap[sym] = df
-    print(f"日K就绪 {len(dfmap)} 只", flush=True)
-
-    # 交易日序列：上证指数优先，失败则用样本股日期并集
+def market_state():
+    """上证指数年线状态 → 市场结构 + 建议仓位"""
     try:
-        ref = S.get_kline("sh000001", n=900)
+        df = S.get_kline("sh000001", n=500)
+        if df is None or len(df) < 260:
+            return {}
+        close = float(df["close"].iloc[-1])
+        ma60 = float(df["close"].rolling(60).mean().iloc[-1])
+        ma250 = float(df["close"].rolling(250).mean().iloc[-1])
+        prev250 = float(df["close"].rolling(250).mean().iloc[-21])
+        slope_up = ma250 > prev250
+        pct = round((close / float(df["close"].iloc[-2]) - 1) * 100, 2)
+        if close > ma250 and slope_up:
+            struc, pos, hint = "牛市结构", "可满仓", "年线之上且年线上行，持股为主"
+        elif close < ma250 and not slope_up:
+            struc, pos, hint = "熊市结构", "半仓以下", "年线之下且年线下行，只做反弹，不重仓"
+        elif close > ma250:
+            struc, pos, hint = "震荡偏强", "六成仓", "站上年线但年线未上行，控制回撤"
+        else:
+            struc, pos, hint = "震荡偏弱", "三成仓", "年线下方整理，站回年线再加仓"
+        return {"close": round(close, 2), "pct": pct, "ma60": round(ma60, 2),
+                "ma250": round(ma250, 2), "slope_up": bool(slope_up),
+                "structure": struc, "position": pos, "hint": hint}
     except Exception:
-        ref = None
-    if ref is None or ref.empty:
-        dates = sorted({d for df in dfmap.values() for d in df["day"].tolist()})[-HIST_DAYS:]
-    else:
-        dates = ref["day"].tolist()[-HIST_DAYS:]
-    print("回溯区间", dates[0], "→", dates[-1], f"{len(dates)} 个交易日", flush=True)
+        return {}
 
-    today = dates[-1]
-    today_str = today.replace("-", "")
 
-    # 当天全量（内嵌 bars）
-    t0 = time.time()
-    rows, bars = [], {}
-    def one_today(t):
+def main():
+    t_start = time.time()
+    tg = SV.get_targets(10000)
+    if LIMIT:
+        tg = tg[:LIMIT]
+    print(f"全市场目标 {len(tg)} 只", flush=True)
+    pool_syms = {t["symbol"] for t in tg[:POOL_DEFAULT]}
+    codes = [t["symbol"][2:] for t in tg]
+
+    fmap = F.fetch_many(codes, chunk=60, workers=8)
+    periods = F.fetch_periods([t["symbol"][2:] for t in tg[:POOL_DEFAULT]], chunk=60, workers=6)
+    print(f"财务就绪 {round(time.time() - t_start)}s，开始取日K…", flush=True)
+
+    dfpool, all_rows, failed = {}, [], [0]
+
+    def work(t):
         sym = t["symbol"]
-        df = dfmap.get(sym)
-        if df is None:
-            return None
         try:
-            return score_row(sym, t, df, fmap.get(sym[2:], {})), pack(df.tail(BARS).to_dict("records"))
-        except Exception as e:
-            print("fail", sym, e, file=sys.stderr)
+            df = S.get_kline(sym, n=500)
+            if df is None or len(df) < 300:
+                failed[0] += 1
+                return None
+            row = score_row(sym, t, df, fmap.get(sym[2:], {}))
+            if not row:
+                return None
+            row["abbr"] = abbr(row.get("name") or "")
+            return row, (df if sym in pool_syms else None)
+        except Exception:
+            failed[0] += 1
             return None
-    with ThreadPoolExecutor(max_workers=8) as ex:
-        for item in ex.map(one_today, tg):
-            if item and item[0]:
-                rows.append(item[0]); bars[item[0]["symbol"]] = item[1]
-    print(f"当天完成 {len(rows)} 只 {round(time.time() - t0, 1)}s", flush=True)
-    if len(rows) < 50:
-        print("样本不足，放弃发布")
-        return 1
-    rows.sort(key=lambda r: -r["总分"])
 
-    # 历史日（不含当天）
+    done = 0
+    with ThreadPoolExecutor(max_workers=WORKERS) as ex:
+        for item in ex.map(work, tg):
+            done += 1
+            if item:
+                row, df = item
+                all_rows.append(row)
+                if df is not None:
+                    dfpool[row["symbol"]] = df
+            if done % 500 == 0:
+                print(f"  已处理 {done}/{len(tg)}，成功 {len(all_rows)}，{round(time.time() - t_start)}s",
+                      flush=True)
+
+    print(f"行情完成 {len(all_rows)} 只（失败 {failed[0]}），{round(time.time() - t_start)}s", flush=True)
+    if len(all_rows) < 100:
+        print("样本过少，放弃发布")
+        return 1
+
+    all_rows.sort(key=lambda r: -r["总分"])
+    today_str = str(all_rows[0]["date"]).replace("-", "")
+    today = int(today_str)
+
+    pool_rows = [r for r in all_rows if r["symbol"] in pool_syms]
+    bars = {r["symbol"]: pack(dfpool[r["symbol"]].tail(BARS_EMBED).to_dict("records"))
+            for r in pool_rows[:EMBED_ROWS] if r["symbol"] in dfpool}
+
+    try:
+        ref = S.get_kline("sh000001", n=500)
+        dates = ref["day"].tolist()[-HIST_DAYS:] if ref is not None and not ref.empty else []
+    except Exception:
+        dates = []
+    if not dates:
+        dates = sorted({d for df in dfpool.values() for d in df["day"].tolist()})[-HIST_DAYS:]
+    dates = [d for d in dates if d.replace("-", "") != today_str]
+
     def one_day(d):
         ymd = d.replace("-", "")
         rows_d = []
         for t in tg:
-            sym = t["symbol"]; df = dfmap.get(sym)
-            if df is None:
+            sym = t["symbol"]
+            if sym not in pool_syms or sym not in dfpool:
                 continue
             try:
-                row = score_row(sym, t, df[df["day"] <= d], fina_at(periods, sym[2:], ymd))
+                row = score_row(sym, t, dfpool[sym][dfpool[sym]["day"] <= d],
+                                fina_at(periods, sym[2:], ymd))
                 if row:
                     rows_d.append(row)
             except Exception:
@@ -140,37 +215,41 @@ def main():
         rows_d.sort(key=lambda r: -r["总分"])
         return ymd, rows_d
 
-    hist_dates, hist_rows_map = [], {}
-    with ThreadPoolExecutor(max_workers=4) as ex:
-        for ymd, rd in ex.map(one_day, dates[:-1]):
-            if len(rd) > 50:
-                hist_dates.append(ymd); hist_rows_map[ymd] = rd
-    print(f"历史 {len(hist_dates)} 天完成", flush=True)
+    hist_dates, hist_rows = [], {}
+    if dates:
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            for ymd, rd in ex.map(one_day, dates):
+                if len(rd) > 50:
+                    hist_dates.append(ymd)
+                    hist_rows[ymd] = rd
+    print(f"历史 {len(hist_dates)} 天完成，{round(time.time() - t_start)}s", flush=True)
 
     # ---------------- 输出 ----------------
     (DIST / "data" / "hist").mkdir(parents=True, exist_ok=True)
 
-    allbars = {}
-    for sym, df in dfmap.items():
-        allbars[sym] = pack(df.tail(HIST_BARS).to_dict("records"))
-    (DIST / "data" / "bars.json").write_text(
-        json.dumps(allbars, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    (DIST / "data" / "bars.json").write_text(json.dumps(
+        {r["symbol"]: pack(dfpool[r["symbol"]].tail(BARS_HIST).to_dict("records"))
+         for r in pool_rows if r["symbol"] in dfpool},
+        ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
 
     for ymd in hist_dates:
         (DIST / "data" / "hist" / f"{ymd}.json").write_text(
-            json.dumps(hist_rows_map[ymd], ensure_ascii=False, separators=(",", ":")),
-            encoding="utf-8")
+            json.dumps(hist_rows[ymd], ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
 
-    dates_sorted = sorted(hist_dates, reverse=True)
-    (DIST / "data" / "dates.json").write_text(json.dumps(dates_sorted), encoding="utf-8")
+    (DIST / "data" / f"all_{today_str}.json").write_text(
+        json.dumps(all_rows, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
 
-    payload = {"date": int(today_str), "rows": rows, "bars": bars,
-               "history": dates_sorted, "built": time.strftime("%Y-%m-%d %H:%M")}
+    payload = {"date": today, "rows": pool_rows, "bars": bars,
+               "history": sorted(hist_dates, reverse=True),
+               "pool_default": POOL_DEFAULT, "market": market_state(),
+               "built": time.strftime("%Y-%m-%d %H:%M")}
     js = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     tpl = (ROOT / "report_template.html").read_text(encoding="utf-8")
-    html = tpl.replace("/*__PAYLOAD__*/ null", js)
-    (DIST / "index.html").write_text(html, encoding="utf-8")
-    print("完成 index.html", round((DIST / "index.html").stat().st_size / 1e6, 2), "MB")
+    (DIST / "index.html").write_text(tpl.replace("/*__PAYLOAD__*/ null", js), encoding="utf-8")
+
+    print(f"全市场 {len(all_rows)} 只，默认池 {len(pool_rows)} 只，"
+          f"通过 {sum(1 for r in pool_rows if not r['否决'])} 只，总耗时 {round(time.time() - t_start)}s",
+          flush=True)
     return 0
 
 
