@@ -140,6 +140,9 @@ def main():
     print(f"全市场目标 {len(tg)} 只", flush=True)
     pool_syms = {t["symbol"] for t in tg[:POOL_DEFAULT]}
     codes = [t["symbol"][2:] for t in tg]
+    # 成交额（亿元）与流动性排名，便于页面解释"为什么没进池"
+    amt = {t.get("code"): t.get("amount") for t in tg}
+    rank = {t.get("code"): i + 1 for i, t in enumerate(tg)}
 
     fmap = F.fetch_many(codes, chunk=60, workers=8)
     periods = F.fetch_periods([t["symbol"][2:] for t in tg[:POOL_DEFAULT]], chunk=60, workers=6)
@@ -158,6 +161,9 @@ def main():
             if not row:
                 return None
             row["abbr"] = abbr(row.get("name") or "")
+            a = amt.get(row["code"])
+            row["成交额"] = round(float(a) / 1e8, 2) if a not in (None, "") else None
+            row["成交额排名"] = rank.get(row["code"])
             return row, (df if sym in pool_syms else None)
         except Exception:
             failed[0] += 1

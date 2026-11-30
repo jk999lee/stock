@@ -82,6 +82,17 @@
   .subtab td,.subtab th{border-bottom:1px solid #f1f3f6;padding:5px 6px;font-size:12px}
   .subtab th{color:var(--sub);font-weight:500;text-align:left}
   .subtab td.n{text-align:right}
+  #lock{position:fixed;inset:0;background:#f0f2f6;z-index:99;display:flex;align-items:center;justify-content:center}
+  #lock.hide{display:none}
+  .lockbox{background:#fff;border:1px solid var(--line);border-radius:14px;padding:26px 26px 22px;
+           width:min(340px,86vw);box-shadow:0 10px 30px rgba(20,30,60,.08);text-align:center}
+  .lockbox h2{font-size:15px;margin:0 0 6px;font-weight:600}
+  .lockbox p{color:var(--sub);font-size:12px;margin:0 0 14px;line-height:1.7}
+  .lockbox input{width:100%;text-align:center;letter-spacing:2px;padding:9px 10px}
+  .lockbox button{width:100%;margin-top:10px;padding:9px;border:0;border-radius:8px;background:var(--accent);
+           color:#fff;font-size:13px;font-weight:600;cursor:pointer;font-family:inherit}
+  .lockbox button:active{opacity:.85}
+  .lockbox .err{color:#c2410c;font-size:12px;height:16px;margin-top:8px}
   @media(max-width:1080px){.wrap{flex-direction:column}.right{width:100%;position:static}.left{width:100%}}
   @media(max-width:760px){
     header{padding:8px 10px;gap:7px}
@@ -96,7 +107,7 @@
     .pool{padding:2px 6px;gap:5px}
     td{padding:7px 5px;max-width:none}
     thead th{padding:7px 5px}
-    .col-mkt,.col-sig,.col-np,.col-veto,.col-code,.col-close{display:none}
+    .col-mkt,.col-amt,.col-sig,.col-np,.col-veto,.col-code,.col-close{display:none}
     .cmini{display:block;color:var(--sub);font-size:10px;font-weight:400}
     td.name{max-width:none}
     table{table-layout:fixed}
@@ -117,6 +128,15 @@
 </style>
 </head>
 <body>
+<div id="lock">
+  <div class="lockbox">
+    <h2>模型1 · 稳健波段</h2>
+    <p>请输入访问密码</p>
+    <input id="pwInput" type="password" inputmode="text" autocomplete="off" placeholder="密码">
+    <button id="pwBtn">进入</button>
+    <div class="err" id="pwErr"></div>
+  </div>
+</div>
 <header>
   <h1>模型1 · 稳健波段</h1>
   <span class="tag" id="hdr-date">—</span>
@@ -134,6 +154,7 @@
   <select id="sortSel">
     <option value="总分">按总分</option>
     <option value="pct">按涨幅</option>
+    <option value="成交额">按成交额</option>
     <option value="mktcap">按市值</option>
     <option value="vr">按量比</option>
     <option value="基本面">按基本面</option>
@@ -173,6 +194,7 @@
             <th class="num col-close" data-s="close" style="width:72px">收盘</th>
             <th class="num" data-s="pct" style="width:66px">涨跌</th>
             <th class="num col-fin" data-s="基本面" style="width:74px">基本面</th>
+            <th class="num col-amt" data-s="成交额" style="width:82px">成交额(亿)</th>
             <th class="num col-mkt" data-s="mktcap" style="width:78px">市值(亿)</th>
             <th class="num col-np" data-s="净利同比" style="width:82px">净利同比</th>
             <th class="col-sig">信号</th><th class="col-veto">否决</th>
@@ -205,7 +227,7 @@
 </div>
 
 <footer>
-  规则口径来自《均线理论》四节讲义与十倍股主线逻辑；形态识别为程序近似，最终以人工看图为准。本看板只做筛选，不构成投资建议。
+  选股逻辑来自《均线理论》，形态识别以人工看图为准。本页面只做筛选，不构成投资建议。
 </footer>
 
 <script>window.__DATA__ = /*__PAYLOAD__*/ null;</script>
@@ -269,6 +291,7 @@ function render(){
       <td class="num col-close ${cls}">${fmt(r.close)}</td>
       <td class="num ${cls}">${r.pct>=0?"+":""}${fmt(r.pct)}%</td>
       <td class="num col-fin">${fin}<span style="color:var(--sub);font-size:10px">/28</span></td>
+      <td class="num col-amt">${r.成交额?fmt(r.成交额,2):"—"}</td>
       <td class="num col-mkt">${r.mktcap?fmt(r.mktcap,0):"—"}</td>
       <td class="num col-np ${npCls}">${npTxt}</td>
       <td class="col-sig">${sig||(bad?'<span class="none">仅均线</span>':'<span class="none">—</span>')}</td>
@@ -400,9 +423,13 @@ async function searchSelf(q){
   $("#s-name").textContent = r.name || r.code;
   $("#s-code").textContent = r.code + " · " + r.date;
   $("#s-score").innerHTML = `<span class="${cls}">${fmt(r.close)} ${r.pct>=0?"+":""}${fmt(r.pct)}%</span>　<b>${r.总分}</b>/100`;
-  $("#s-veto").innerHTML = r.否决.length
+  const inPool = (D.rows || []).some(x => x.symbol === r.symbol);
+  const poolTip = inPool ? ""
+    : `<div class="veto">未进入前${D.pool_default||1000}成交额池：成交额排名 #${r.成交额排名||"—"}`
+      + `，池子门槛约 #${D.pool_default||1000}。不是漏算，是流动性过滤；看它请切「不限制」。</div>`;
+  $("#s-veto").innerHTML = poolTip + (r.否决.length
     ? '<div class="veto">否决项：' + r.否决.join("、") + '</div>'
-    : '<div class="pass">无否决项，全部通过</div>';
+    : '<div class="pass">无否决项，全部通过</div>');
   const sigs = r.信号.filter(s=>["年线托底","年线上行","多头排列","金融类"].indexOf(s)<0);
   $("#s-sig").innerHTML = sigs.length
     ? '<span style="color:var(--sub)">买点信号：</span>' + sigs.map(s=>`<span class="chip">${s}</span>`).join("")
@@ -415,6 +442,7 @@ async function searchSelf(q){
   const sign = v => (v===null||v===undefined) ? "—" : ((v>=0?"+":"") + v.toFixed(1) + "%");
   const val = (v,u) => (v===null||v===undefined) ? "—" : (v + (u||""));
   $("#s-kv").innerHTML = [
+    ["成交额", (r.成交额 ? fmt(r.成交额,2) + " 亿" : "—") + "　<span style=\"color:var(--sub)\">排名 #" + (r.成交额排名 || "—") + "</span>"],
     ["报告期", r.报告期 || "无数据"],
     ["营收/净利", `${val(r.营收,"亿")} / ${val(r.净利,"亿")}`],
     ["同比", `营收 ${sign(r.营收同比)}　净利 ${sign(r["净利同比"])}`],
@@ -520,6 +548,26 @@ $("#more").onclick = () => { state.cap += 300; render(); };
 document.querySelectorAll("thead th[data-s]").forEach(th=>th.onclick=()=>{
   const s=th.dataset.s; if(state.sort===s) state.asc=!state.asc; else {state.sort=s; state.asc=false;} render(); });
 window.addEventListener("resize",()=>{ if(state.sel){ const r = state.rows.find(x=>x.symbol===state.sel); if(r) draw(r); } });
+
+$("#poolName").textContent = "前" + (D.pool_default||1000) + " 流动性池";
+/* ---------- 访问密码 ---------- */
+const PASS = "zzly888";
+function store(k, v){ try{ localStorage.setItem(k, v); return true; }catch(e){
+  try{ sessionStorage.setItem(k, v); return true; }catch(e2){ return false; } } }
+function read(k){ try{ return localStorage.getItem(k) || sessionStorage.getItem(k); }catch(e){ return null; } }
+function unlock(){ document.getElementById("lock").classList.add("hide"); }
+function initLock(){
+  if(read("kb_pw") === PASS){ unlock(); return; }
+  const inp = document.getElementById("pwInput"), err = document.getElementById("pwErr");
+  const go = () => {
+    if(inp.value === PASS){ store("kb_pw", PASS); unlock(); }
+    else { err.textContent = "密码不对，请重试"; inp.value = ""; inp.focus(); }
+  };
+  document.getElementById("pwBtn").onclick = go;
+  inp.addEventListener("keydown", e => { if(e.key === "Enter") go(); });
+  inp.focus();
+}
+initLock();
 
 headText(); render();
 if(state.rows.length) open(state.rows.slice().sort((a,b)=>b.总分-a.总分)[0].symbol);
