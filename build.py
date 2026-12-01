@@ -33,8 +33,10 @@ BARS_EMBED = 250                                           # 当天内嵌K线根
 EMBED_ROWS = int(os.environ.get("EMBED_ROWS", 300))          # 只给总分前N名内嵌K线，其余懒加载
 BARS_HIST = 260                                            # 历史懒加载K线根数
 LIMIT = int(os.environ.get("TEST_LIMIT", 0))               # 本地自测限样本，0=不限
+REALTIME = os.environ.get("REALTIME", "0") == "1"          # 盘中模式：只扫默认池、用当日未完成K线
 DIST = ROOT / "dist"
 DISC_LAG = 45
+TODAY = datetime.now().strftime("%Y-%m-%d")
 
 FINA_KEYS = ("报告期", "营收", "净利", "营收同比", "净利同比", "扣非同比", "ROE", "毛利率",
              "净利率", "负债率", "现金含量")
@@ -72,6 +74,41 @@ def abbr(name):
                 break
     return "".join(out)
 
+
+
+def intraday_bar(sym, today):
+    """盘中：用5分钟K拼出当日未完成bar（同源数据，量纲与日K一致）"""
+    url = ("https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/"
+           f"CN_MarketData.getKLineData?symbol={sym}&scale=5&ma=no&datalen=60")
+    txt = S._get(url)
+    if not txt:
+        return None
+    try:
+        arr = json.loads(txt)
+    except Exception:
+        return None
+    bars = [b for b in arr if str(b.get("day", ""))[:10] == today]
+    if not bars:
+        return None
+    return {"day": today,
+            "open": float(bars[0]["open"]),
+            "high": max(float(b["high"]) for b in bars),
+            "low": min(float(b["low"]) for b in bars),
+            "close": float(bars[-1]["close"]),
+            "volume": sum(float(b["volume"]) for b in bars)}
+
+
+def patch_today(df, sym, today):
+    """把当日盘中数据补进日K最后一根；日K已含当天则原样返回"""
+    if df is None or df.empty:
+        return df
+    if str(df["day"].iloc[-1])[:10] == today:
+        return df
+    bar = intraday_bar(sym, today)
+    if not bar:
+        return df
+    import pandas as _pd
+    return _pd.concat([df, _pd.DataFrame([bar])], ignore_index=True)
 
 def pack(bars):
     return [[int(rec["day"].replace("-", "")),
@@ -134,7 +171,8 @@ def market_state():
 
 def main():
     t_start = time.time()
-    tg = SV.get_targets(10000)
+    # 盘中只取默认池（快），收盘版扫全市场
+    tg = SV.get_targets(POOL_DEFAULT if REALTIME else 10000)
     if LIMIT:
         tg = tg[:LIMIT]
     print(f"全市场目标 {len(tg)} 只", flush=True)
@@ -154,6 +192,8 @@ def main():
         sym = t["symbol"]
         try:
             df = S.get_kline(sym, n=500)
+            if REALTIME:
+                df = patch_today(df, sym, TODAY)
             if df is None or len(df) < 300:
                 failed[0] += 1
                 return None
@@ -183,7 +223,7 @@ def main():
                       flush=True)
 
     print(f"行情完成 {len(all_rows)} 只（失败 {failed[0]}），{round(time.time() - t_start)}s", flush=True)
-    if len(all_rows) < 100:
+    if len(all_rows) < min(100, int(len(tg) * 0.6)):
         print("样本过少，放弃发布")
         return 1
 
@@ -228,6 +268,9 @@ def main():
                 if len(rd) > 50:
                     hist_dates.append(ymd)
                     hist_rows[ymd] = rd
+    if REALTIME:
+        hist_rows[today_str] = pool_rows
+        hist_dates.append(today_str)
     print(f"历史 {len(hist_dates)} 天完成，{round(time.time() - t_start)}s", flush=True)
 
     # ---------------- 输出 ----------------
@@ -248,12 +291,13 @@ def main():
     payload = {"date": today, "rows": pool_rows, "bars": bars,
                "history": sorted(hist_dates, reverse=True),
                "pool_default": POOL_DEFAULT, "market": market_state(),
+               "realtime": REALTIME, "rt_time": time.strftime("%H:%M"),
                "built": time.strftime("%Y-%m-%d %H:%M")}
     js = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     tpl = (ROOT / "report_template.html").read_text(encoding="utf-8")
     (DIST / "index.html").write_text(tpl.replace("/*__PAYLOAD__*/ null", js), encoding="utf-8")
 
-    print(f"全市场 {len(all_rows)} 只，默认池 {len(pool_rows)} 只，"
+    print(f"{'盘中' if REALTIME else '收盘'}全市场 {len(all_rows)} 只，默认池 {len(pool_rows)} 只，"
           f"通过 {sum(1 for r in pool_rows if not r['否决'])} 只，总耗时 {round(time.time() - t_start)}s",
           flush=True)
     return 0

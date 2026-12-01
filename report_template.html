@@ -4,7 +4,7 @@
 <meta name="robots" content="noindex,nofollow">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>模型1 · 稳健波段选股看板</title>
+<title>模型1 · 稳健波段</title>
 <style>
   :root{--bg:#f5f6f8;--card:#fff;--line:#e6e8ec;--txt:#1f2329;--sub:#6b7280;
         --up:#d8342b;--down:#17995a;--accent:#2f5cff;--warn:#c2410c;}
@@ -69,6 +69,12 @@
   .legend{display:flex;gap:9px;padding:0 14px 8px;font-size:11px;color:var(--sub);flex-wrap:wrap}
   .legend span i{display:inline-block;width:12px;height:2px;margin-right:4px;vertical-align:2px}
   .d-body{padding:12px 14px;border-top:1px solid var(--line)}
+  #single{position:relative}
+  #single .d-head{padding-right:48px}
+  .xbtn{position:absolute;right:10px;top:10px;border:1px solid var(--line);background:#fff;
+        width:28px;height:28px;border-radius:6px;color:var(--sub);font-size:16px;line-height:1;
+        cursor:pointer;font-family:inherit;padding:0;z-index:3}
+  .xbtn:hover{color:#c2410c;border-color:#f0b8a8}
   .kv{display:grid;grid-template-columns:92px 1fr;gap:7px 10px;font-variant-numeric:tabular-nums}
   .kv .k{color:var(--sub)}
   .note{font-size:11px;color:var(--sub);line-height:1.75;padding:9px 14px;background:#fafbfc;border-top:1px solid var(--line)}
@@ -144,6 +150,7 @@
 <header>
   <h1>模型1 · 稳健波段</h1>
   <span class="tag" id="hdr-date">—</span>
+  <span class="tag" id="rtTag" style="display:none;border-color:#f1cf8a;background:#fffaf0;color:#a35b00">盘中</span>
   <div class="spacer"></div>
   <div class="pool">
     <label id="lb1000" class="on"><input type="radio" name="pool" value="1000" checked>前1000</label>
@@ -173,6 +180,7 @@
         <span class="n" id="s-name">—</span>
         <span class="c" id="s-code"></span>
         <span class="p" id="s-score"></span>
+        <button class="xbtn" id="sClose" type="button" title="关闭">×</button>
       </div>
       <div class="d-body">
         <div id="s-veto"></div>
@@ -419,7 +427,9 @@ async function searchSelf(q){
     $("#s-name").textContent = "未找到";
     $("#s-code").textContent = q;
     $("#s-score").textContent = "";
-    $("#s-veto").innerHTML = '<span class="veto">没有匹配到这只票（支持代码、全称、拼音首字母）</span>';
+    $("#s-veto").innerHTML = D.realtime
+      ? '<span class="veto">盘中版只收录前1000成交额池内个股；查全市场请用收盘版</span>'
+      : '<span class="veto">没有匹配到这只票（支持代码、全称、拼音首字母）</span>';
     $("#s-sig").innerHTML = ""; $("#s-sub").innerHTML = ""; $("#s-kv").innerHTML = "";
     return;
   }
@@ -466,6 +476,13 @@ function headText(){
 
 async function loadMode(mode){
   if(loading) return;
+  if(mode === "all" && D.realtime){
+    const tip = $("#lball");
+    tip.title = "盘中版只扫前1000，收盘版才有全市场";
+    document.querySelector('input[name="pool"][value="1000"]').checked = true;
+    $("#cnt").textContent = "盘中版只扫前1000；全市场请在收盘版查看";
+    return;
+  }
   state.mode = mode;
   $("#lb1000").classList.toggle("on", mode!=="all");
   $("#lball").classList.toggle("on", mode==="all");
@@ -524,20 +541,32 @@ function finishLoad(){
 }
 
 /* ---------- 初始化 ---------- */
+if(D.realtime){
+  const rt = $("#rtTag");
+  rt.style.display = "";
+  rt.textContent = "盘中 " + (D.rt_time || "") + " · 未收盘";
+  const lab = $("#lball");
+  lab.style.opacity = ".45";
+  lab.title = "盘中版只扫前1000，收盘版才有全市场";
+  const allInp = document.querySelector('input[name="pool"][value="all"]');
+  if(allInp) allInp.disabled = true;
+}
 const mk = D.market || {};
 if(mk.structure){
   $("#mkt").innerHTML = `<span>大盘：<b>${mk.structure}</b></span>
     <span>上证 ${mk.close}（${mk.pct>=0?"+":""}${mk.pct}%）</span>
     <span>年线 ${mk.ma250} <b>${mk.slope_up?"上行":"下行"}</b></span>
     <span>建议仓位：<b>${mk.position}</b></span>
-    <span style="color:#a98a55">${mk.hint||""}</span>`;
+    <span style="color:#a98a55">${mk.hint||""}</span>`
+    + (D.realtime ? '<span style="color:#c2410c">盘中按未完成K线计算，量比/量能类信号仅参考</span>' : '');
 }else{ $("#mkt").style.display="none"; }
 
 if(HIST.length){
   const sel = $("#dateSel");
   sel.style.display = "";
-  sel.innerHTML = `<option value="${D.date}">${dstr(D.date)}（最新）</option>` +
-    HIST.map(d => `<option value="${d}">${dstr(+d)}</option>`).join("");
+  const tag = D.realtime ? "盘中" : "收盘";
+  sel.innerHTML = `<option value="${D.date}">${dstr(D.date)}（今日 · ${tag}）</option>` +
+    HIST.filter(d => +d !== D.date).map(d => `<option value="${d}">${dstr(+d)}</option>`).join("");
   sel.onchange = e => loadDay(e.target.value);
 }
 
@@ -547,6 +576,7 @@ function runSelf(){
   if(v) searchSelf(v);
 }
 $("#selfBtn").addEventListener("click", runSelf);
+$("#sClose").addEventListener("click", () => { $("#single").style.display = "none"; });
 $("#selfInput").addEventListener("keydown", e=>{
   if(e.key === "Enter"){ e.preventDefault(); runSelf(); }
 });
