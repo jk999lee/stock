@@ -215,11 +215,13 @@ def market_state():
 def main():
     t_start = time.time()
     bj = bj_now()
-    # 盘中任务如果被 Actions 排队拖到 15:00 之后才开跑，直接放弃发布，
-    # 避免把已经跑好的收盘结果覆盖成“盘中快照”
-    if REALTIME and bj.hour * 60 + bj.minute >= 15 * 60:
-        print(f"现在北京时间 {bj:%H:%M}，已过 15:00，盘中构建放弃发布（不覆盖收盘结果）", flush=True)
-        return 1
+    # 盘中的有效窗口到 15:40（收盘任务启动）为止：14:15—15:40 之间手点仍按盘中口径出数，
+    # 15:40 之后再启动就跳过，避免把已经跑好的收盘结果覆盖成“盘中快照”
+    if REALTIME and bj.hour * 60 + bj.minute >= 15 * 60 + 40:
+        # 这是“按规则跳过”，不是出错：退出码给 0，Actions 里显示绿勾 + notice，
+        # 免得每天下午手点一次盘中任务都变红叉
+        print(f"::notice::现在北京时间 {bj:%H:%M}，已过 15:40，盘中构建按规则跳过，不发布、不覆盖收盘结果", flush=True)
+        return 0
     # 盘中只取默认池（快），收盘版扫全市场
     tg = SV.get_targets(POOL_DEFAULT if REALTIME else 10000)
     if LIMIT:
