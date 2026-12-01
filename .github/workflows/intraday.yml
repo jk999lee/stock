@@ -1,6 +1,7 @@
 name: 当天数据
 
 # 北京时间 10:45 与 14:15（UTC 02:45 / 06:15），周一到周五，只扫前1000池
+# 若被 Actions 排队拖到北京时间 15:00 之后才开跑，build.py 会自动放弃发布，不覆盖收盘结果
 on:
   schedule:
     - cron: "45 2 * * 1-5"
@@ -13,7 +14,7 @@ permissions:
   id-token: write
 
 concurrency:
-  group: pages
+  group: intraday          # 与收盘任务分开排队，避免盘中任务把收盘部署取消
   cancel-in-progress: true
 
 jobs:
