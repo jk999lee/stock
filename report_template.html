@@ -404,10 +404,19 @@ function draw(r){
 
 /* ---------- 自选股单票打分 ---------- */
 let SEARCH = null;
+async function grabJSON(paths){
+  for(const p of paths){
+    try{ const d = await (await fetch(p)).json(); if(Array.isArray(d) && d.length) return d; }catch(e){}
+  }
+  return null;
+}
 async function ensureSearch(){
-  if(SEARCH) return SEARCH;
-  try{ SEARCH = await (await fetch("data/search_latest.json")).json(); }
-  catch(e){ SEARCH = (D.rows || []).slice(); }
+  if(SEARCH && SEARCH.length) return SEARCH;
+  SEARCH = await grabJSON([
+    "data/search_latest.json",
+    "data/all_latest.json",
+    "data/all_" + D.date + ".json"
+  ]);
   if(!SEARCH || !SEARCH.length) SEARCH = (D.rows || []).slice();
   return SEARCH;
 }
@@ -437,9 +446,11 @@ async function searchSelf(q){
     $("#s-name").textContent = "未找到";
     $("#s-code").textContent = q;
     $("#s-score").textContent = "";
-    $("#s-veto").innerHTML = D.realtime
-      ? '<span class="veto">没找到这只票：指数/基金/新股可能不在收录范围；也可稍后收盘版再试</span>'
-      : '<span class="veto">没有匹配到这只票（支持代码、全称、拼音首字母）</span>';
+    const thin = !SEARCH || SEARCH.length < 2000;
+    $("#s-veto").innerHTML = '<span class="veto">没找到这只票（支持代码、全称、拼音首字母）。'
+      + (thin ? '当前自选股索引只有 ' + (SEARCH ? SEARCH.length : 0) + ' 只，可能还没跑完收盘版，稍后再试。' : '')
+      + (D.realtime ? '盘中版只扫前1000池，池外票以最近一次收盘口径查询。' : '')
+      + '</span>';
     $("#s-sig").innerHTML = ""; $("#s-sub").innerHTML = ""; $("#s-kv").innerHTML = "";
     return;
   }

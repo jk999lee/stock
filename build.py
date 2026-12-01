@@ -228,8 +228,7 @@ def main():
         sym = t["symbol"]
         try:
             df = S.get_kline(sym, n=500)
-            if REALTIME:
-                df = patch_today(df, sym, TODAY)
+            df = patch_today(df, sym, TODAY)
             if df is None or len(df) < 300:
                 failed[0] += 1
                 return None
@@ -304,8 +303,8 @@ def main():
                 if len(rd) > 50:
                     hist_dates.append(ymd)
                     hist_rows[ymd] = rd
-    if REALTIME:
-        hist_rows[today_str] = pool_rows
+    hist_rows[today_str] = pool_rows
+    if today_str not in hist_dates:
         hist_dates.append(today_str)
     print(f"历史 {len(hist_dates)} 天完成，{round(time.time() - t_start)}s", flush=True)
 
@@ -325,20 +324,30 @@ def main():
         json.dumps(all_rows, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
 
     # 自选股搜索索引：当日全市场（盘中则池内 + 上一版收盘全市场兜底）
-    search_rows = [dict(r) for r in pool_rows]
+    prev_ok = True
     if REALTIME:
+        search_rows = [dict(r) for r in pool_rows]
         seen = {r["code"] for r in pool_rows}
-        for r in load_prev_index():
+        prev = load_prev_index()
+        prev_ok = bool(prev)
+        for r in prev:
             if r.get("code") and r["code"] not in seen:
                 r2 = dict(r)
                 r2["stale"] = True
                 r2.setdefault("abbr", abbr(r2.get("name") or ""))
                 search_rows.append(r2)
                 seen.add(r2["code"])
+        search_rows.sort(key=lambda r: -r["总分"])
+    else:
+        # 收盘版扫的是全市场，索引直接给全市场，自选股不受 1000 池限制
+        search_rows = [dict(r) for r in all_rows]
     (DIST / "data" / f"search_{today_str}.json").write_text(
         json.dumps(search_rows, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-    (DIST / "data" / "search_latest.json").write_text(
-        json.dumps(search_rows, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    if prev_ok:
+        (DIST / "data" / "search_latest.json").write_text(
+            json.dumps(search_rows, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    else:
+        print("  上一版全市场索引未取到，保留旧索引不覆盖（自选股仍按上次收盘口径可查）", flush=True)
     if not REALTIME:
         (DIST / "data" / "all_latest.json").write_text(
             json.dumps(all_rows, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
