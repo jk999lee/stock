@@ -1,7 +1,7 @@
 name: 当天数据
 
 # 北京时间 10:45 与 14:15（UTC 02:45 / 06:15），周一到周五，只扫前1000池
-# 若被 Actions 排队拖到北京时间 15:40 之后才开跑（此时收盘任务已启动），build.py 会自动跳过，不覆盖收盘结果
+# 15:40 之后才启动的盘中任务会整单跳过（不产出 dist，也不部署），避免覆盖收盘结果
 on:
   schedule:
     - cron: "45 2 * * 1-5"
@@ -23,29 +23,72 @@ jobs:
     timeout-minutes: 30
     env:
       REALTIME: "1"
+    outputs:
+      ready: ${{ steps.check.outputs.ready }}
     steps:
+      # 1) 时点闸门：过 15:40 直接整单跳过（后面的步骤都不跑，也不上传空产物）
+      - name: 时点闸门
+        id: gate
+        run: |
+          # 用 UTC 加 8 小时换算北京时间，不依赖 runner 的时区数据
+          H=$(date -u +%H); M=$(date -u +%M)
+          MIN=$((10#$H * 60 + 10#$M + 480))
+          if [ $MIN -ge 1440 ]; then MIN=$((MIN - 1440)); fi
+          BJ=$(printf "%02d:%02d" $((MIN / 60)) $((MIN % 60)))
+          echo "北京时间 $BJ"
+          if [ $MIN -ge 940 ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::北京时间 $BJ，已过 15:40，盘中任务跳过（不覆盖收盘结果）"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: actions/checkout@v4
+        if: steps.gate.outputs.skip == 'false'
 
       - uses: actions/setup-python@v5
+        if: steps.gate.outputs.skip == 'false'
         with:
           python-version: "3.11"
 
       - name: 安装依赖
+        if: steps.gate.outputs.skip == 'false'
         run: pip install -r requirements.txt
 
       - name: 生成当天数据
+        if: steps.gate.outputs.skip == 'false'
         run: python build.py
 
+      # 2) 产物闸门：build.py 自己也可能因时点/样本不足提前退出，没产出就不上传
+      - name: 检查产物
+        id: check
+        if: steps.gate.outputs.skip == 'false'
+        run: |
+          if [ -f dist/index.html ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+            echo "dist/index.html 已生成"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::本次没有生成 dist/index.html（多为已过时点或样本不足），跳过部署"
+          fi
+
+      - name: 跳过提示
+        if: steps.gate.outputs.skip == 'true'
+        run: echo "本次为计划内跳过，无部署动作"
+
       - uses: actions/configure-pages@v5
+        if: steps.gate.outputs.skip == 'false' && steps.check.outputs.ready == 'true'
         with:
           enablement: true
 
       - uses: actions/upload-pages-artifact@v3
+        if: steps.gate.outputs.skip == 'false' && steps.check.outputs.ready == 'true'
         with:
           path: dist
 
   deploy:
     needs: build
+    if: needs.build.outputs.ready == 'true'
     runs-on: ubuntu-latest
     environment:
       name: github-pages
