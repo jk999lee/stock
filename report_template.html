@@ -304,7 +304,9 @@ function render(){
     const npv = r["净利同比"];
     const npCls = npv===null||npv===undefined ? "" : (npv>=0?"up":"down");
     const npTxt = npv===null||npv===undefined ? "—" : (npv>=0?"+":"")+npv.toFixed(1)+"%";
-    const fin = r.基本面===null||r.基本面===undefined ? "—" : r.基本面;
+    const finRaw = r.基本面===null||r.基本面===undefined ? "—" : r.基本面;
+    const fin = r.基本面缺失
+      ? `${finRaw}<sup title="财务接口未取到，按兜底 8 分计" style="color:var(--warn)">*</sup>` : finRaw;
     return `<tr data-sym="${r.symbol}" class="${state.sel===r.symbol?'sel':''}">
       <td class="code col-code">${r.code}</td>
       <td class="name">${r.name||"—"}<span class="cmini">${r.code}</span><span class="vmini">${r.否决.length? " · "+r.否决.join("、"):""}</span></td>
@@ -344,7 +346,9 @@ async function open(sym){
   const kv = [
     ["总分", `<b>${r.总分}</b> / 100`],
     ["分项", `<span style="color:var(--sub)">趋势 ${sb.趋势||0} · 均线 ${sb.均线||0} · 买点 ${sb.买点||0} · 量价 ${sb.量价||0} · 基本面 ${sb.基本面||0}</span>`],
-    ["基本面", `<b>${sb.基本面||0}</b>/28　<span style="color:var(--sub)">${r.报告期||"无数据"}</span>`],
+    ["基本面", r.基本面缺失
+      ? `<b>${sb.基本面||0}</b>/28　<span style="color:var(--warn)">财务接口未取到，按兜底 8 分计</span>`
+      : `<b>${sb.基本面||0}</b>/28　<span style="color:var(--sub)">${r.报告期||"无数据"}${r.财务数据日? "（沿用 "+r.财务数据日+" 缓存）":""}</span>`],
     ["营收 / 净利", `${val(r.营收,"亿")} / ${val(r.净利,"亿")}`],
     ["同比", `营收 ${sign(r.营收同比)}　净利 ${sign(r["净利同比"])}`],
     ["ROE / 毛利率", `${val(r.ROE,"%")} / ${val(r.毛利率,"%")}　<span style="color:var(--sub)">净利率 ${val(r.净利率,"%")}</span>`],
@@ -622,11 +626,14 @@ if(mk.structure){
         ? `<span style="color:#c2410c">收盘构建还没跑完，当前仍是盘中快照（构建于 ${D.built||"—"}）</span>`
         : `<span style="color:#c2410c">盘中按未完成K线计算，量比/量能类信号仅参考</span>`)
     : "";
+  const cov = D.fina ? D.fina.pct : null;
+  const covTip = (cov!==null && cov<90)
+    ? `<span style="color:var(--warn)">基本面仅命中 ${cov}%（${D.fina.ok}/${D.fina.total}），其余按兜底 8 分计，分数整体偏低</span>` : "";
   $("#mkt").innerHTML = `<span>大盘：<b>${mk.structure}</b></span>
     <span>上证 ${mk.close}（${mk.pct>=0?"+":""}${mk.pct}%）</span>
     <span>年线 ${mk.ma250} <b>${mk.slope_up?"上行":"下行"}</b></span>
     <span>建议仓位：<b>${mk.position}</b></span>
-    <span style="color:#a98a55">${mk.hint||""}</span>${tipSpan}`;
+    <span style="color:#a98a55">${mk.hint||""}</span>${covTip}${tipSpan}`;
 }else{ $("#mkt").style.display="none"; }
 
 if(HIST.length){

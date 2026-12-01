@@ -34,6 +34,7 @@ EMBED_ROWS = int(os.environ.get("EMBED_ROWS", 300))          # 只给总分前N�
 BARS_HIST = 260                                            # 历史懒加载K线根数
 LIMIT = int(os.environ.get("TEST_LIMIT", 0))               # 本地自测限样本，0=不限
 REALTIME = os.environ.get("REALTIME", "0") == "1"          # 盘中模式：只扫默认池、用当日未完成K线
+VERSION = "2026-12-01c"      # 构建版本号，日志第一行会打出来，便于确认仓库里跑的是不是最新代码
 DIST = ROOT / "dist"
 DISC_LAG = 45
 BJ = timezone(timedelta(hours=8))          # 所有时点一律按北京时间
@@ -174,6 +175,9 @@ def score_row(sym, meta, df, fina):
     row = SV.to_row(r)
     row["基本面"] = sc["分项"].get("基本面")
     row["扣非同比"] = fina.get("扣非同比")
+    # 财务接口没取到：分项里仍是兜底 8 分，但页面要标出来，别让读者当成真实财务评分
+    row["基本面缺失"] = not bool(fina.get("报告期"))
+    row["财务数据日"] = fina.get("数据日期") or None
     return row
 
 
@@ -215,12 +219,14 @@ def market_state():
 def main():
     t_start = time.time()
     bj = bj_now()
+    print(f"[build] {VERSION} REALTIME={int(REALTIME)} POOL={POOL_DEFAULT} HIST_DAYS={HIST_DAYS} "
+          f"北京时间 {bj:%Y-%m-%d %H:%M}", flush=True)
     # 盘中的有效窗口到 15:40（收盘任务启动）为止：14:15—15:40 之间手点仍按盘中口径出数，
     # 15:40 之后再启动就跳过，避免把已经跑好的收盘结果覆盖成“盘中快照”
     if REALTIME and bj.hour * 60 + bj.minute >= 15 * 60 + 40:
         # 这是“按规则跳过”，不是出错：退出码给 0，Actions 里显示绿勾 + notice，
         # 免得每天下午手点一次盘中任务都变红叉
-        print(f"::notice::现在北京时间 {bj:%H:%M}，已过 15:40，盘中构建按规则跳过，不发布、不覆盖收盘结果", flush=True)
+        print(f"::notice::[{VERSION}] 现在北京时间 {bj:%H:%M}，已过 15:40，盘中构建按规则跳过，不发布、不覆盖收盘结果", flush=True)
         return 0
     # 盘中只取默认池（快），收盘版扫全市场
     tg = SV.get_targets(POOL_DEFAULT if REALTIME else 10000)
@@ -233,9 +239,17 @@ def main():
     amt = {t.get("code"): t.get("amount") for t in tg}
     rank = {t.get("code"): i + 1 for i, t in enumerate(tg)}
 
-    fmap = F.fetch_many(codes, chunk=60, workers=8)
-    periods = F.fetch_periods([t["symbol"][2:] for t in tg[:POOL_DEFAULT]], chunk=60, workers=6)
-    print(f"财务就绪 {round(time.time() - t_start)}s，开始取日K…", flush=True)
+    fstats = {}
+    fmap = F.fetch_many(codes, chunk=20, workers=2, stats=fstats)
+    pstats = {}
+    periods = F.fetch_periods([t["symbol"][2:] for t in tg[:POOL_DEFAULT]],
+                              chunk=10, workers=2, stats=pstats)
+    cov = fstats.get("pct", 0)
+    print(f"财务就绪 {round(time.time() - t_start)}s：命中 {fstats.get('ok', 0)}/{len(codes)}"
+          f"（{cov}%），跨日兜底 {fstats.get('filled', 0)} 只，域名 {fstats.get('host') or '—'}"
+          f"；财报期覆盖 {pstats.get('pct', 0)}%，开始取日K…", flush=True)
+    if cov < 90:
+        print(f"::warning::基本面只命中 {cov}%，其余按兜底 8 分计，当日分数整体偏低，排名仅供参考", flush=True)
 
     dfpool, all_rows, failed = {}, [], [0]
 
@@ -374,7 +388,9 @@ def main():
                "history": sorted(hist_dates, reverse=True),
                "pool_default": POOL_DEFAULT, "market": market_state(),
                "realtime": REALTIME, "rt_time": bj_now().strftime("%H:%M"),
-               "built": bj_now().strftime("%Y-%m-%d %H:%M")}
+               "built": bj_now().strftime("%Y-%m-%d %H:%M"),
+               "fina": {"ok": fstats.get("ok", 0), "total": len(codes), "pct": cov,
+                        "filled": fstats.get("filled", 0), "host": fstats.get("host") or ""}}
     js = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     tpl = (ROOT / "report_template.html").read_text(encoding="utf-8")
     (DIST / "index.html").write_text(tpl.replace("/*__PAYLOAD__*/ null", js), encoding="utf-8")
