@@ -1,270 +1,267 @@
-import requests
-import json
-import os
-import time
-import re
-from datetime import datetime
+# -*- coding: utf-8 -*-
+"""模型1 每日构建（GitHub Actions / 本地均可）
 
-# ===================== 配置区 =====================
-DEFAULT_LIQUID = 1000
-LIQUID_OPTIONS = [1000, None]
-# 均线周期，和模型1规则对齐
-MA_LIST = [5,10,15,20,30,60,120,250]
-YEAR_MA = 250
-# 回测参数，默认10天，上限20天
-DEFAULT_HIST_DAYS = 10
-MAX_HIST_DAYS = 20
-# ==================================================
+能力：
+1. 流动性池可切换：前1000（默认）/ 不限制（全A股）。两套结果一次构建都算好，页面即时切换。
+2. 自选股单票打分：代码 / 名称 / 拼音首字母都能查，覆盖全市场，与池子同一套规则。
+3. 大盘择时：读上证指数年线状态，给出市场结构与建议仓位（讲义里的牛市满仓、熊市半仓）。
+4. 历史回看：默认池保留最近 HIST_DAYS 个交易日快照（不限制池只出当天）。
 
-# 简易拼音首字母匹配
-def get_pinyin_abbr(name):
-    pinyin_map = {
-        "泉阳泉":"QYY",
-        "长江电力":"CJDL",
-        "中国神华":"ZGS",
-        "陕西煤业":"SXMY"
-    }
-    for k,v in pinyin_map.items():
-        if k in name:
-            return v
-    return ""
-
-# 行情拉取占位（你原有行情逻辑保留在这个函数内）
-def fetch_all_stock_data():
-    pass
-
-def filter_liquid_pool(all_data, top_n):
-    pool = []
-    for code, item in all_data.items():
-        if item.get("is_st") or item.get("suspended") or item.get("delist"):
-            continue
-        pool.append((code, item["amount"]))
-    if top_n is None:
-        return [c[0] for c in pool]
-    pool.sort(key=lambda x:x[1], reverse=True)
-    return [c[0] for c in pool[:top_n]]
-
-def calc_single_score(stock_data):
-    res = {
-        "total":0,
-        "items":[],
-        "deny_list":[],
-        "signal":""
-    }
-    close = stock_data["close"]
-    ma = stock_data["ma"]
-    ma_year = ma[YEAR_MA]
-    if close < ma_year:
-        res["deny_list"].append("❌否决项：股价在年线下方，不满足多头基础条件")
-    if ma_year <= stock_data["ma_prev"][YEAR_MA]:
-        res["deny_list"].append("❌否决项：年线走平/向下，趋势偏弱")
-
-    score_map = [
-        ("趋势", 20, 20),
-        ("均线结构", 18, 18),
-        ("买点形态", 9, 22),
-        ("量价", 7, 12),
-        ("基本面", 17, 28),
-    ]
-    for name, s, maxs in score_map:
-        hit = False
-        if hit:
-            res["total"] += s
-            res["items"].append({"name":name,"score":s,"max":maxs})
-        else:
-            res["items"].append({"name":name,"score":0,"max":maxs})
-
-    if len(res["deny_list"]) == 0:
-        if hit_buy_condition(stock_data):
-            res["signal"] = "✅买点信号：小三三角"
-        elif hit_reduce_condition(stock_data):
-            res["signal"] = "⚠️减仓信号：跌破30日线，防守减仓"
-        elif hit_clear_condition(stock_data):
-            res["signal"] = "🔴清仓信号：跌破60日线，趋势破位离场"
-        else:
-            res["signal"] = "🟡持有观察：无触发买卖信号"
-    return res
-
-def hit_buy_condition(d):
-    return False
-def hit_reduce_condition(d):
-    return False
-def hit_clear_condition(d):
-    return False
-
-# ===================== 前端HTML模板（已修复手机端：增加查询按钮）=====================
-HTML_TEMPLATE = """
-<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>模型1 稳健波段选股看板</title>
-<style>
-*{box-sizing:border-box;font-family:system-ui, sans-serif;}
-body{padding:12px;max-width:1400px;margin:0 auto;font-size:14px;}
-.ctrl-bar{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:16px;padding:12px;background:#f6f7f8;border-radius:8px;}
-.radio-group label{margin-right:12px;cursor:pointer;}
-.search-box{display:flex;gap:8px;align-items:center;flex-wrap:wrap;}
-.search-box input{padding:8px 8px;width:220px;font-size:14px;}
-.btn{padding:8px 12px;background:#2563eb;color:#fff;border:none;border-radius:4px;cursor:pointer;font-size:14px;}
-.deny{color:#dc2626;font-weight:bold;}
-.signal-buy{color:#16a34a;font-weight:bold;}
-.signal-reduce{color:#f97316;font-weight:bold;}
-.signal-clear{color:#dc2626;font-weight:bold;}
-.card{border:1px solid #e5e7eb;border-radius:8px;padding:12px;margin:12px 0;}
-table{width:100%;border-collapse:collapse;margin-top:12px;font-size:13px;}
-th,td{border:1px solid #ddd;padding:7px;text-align:left;}
-.pass-lock{position:fixed;inset:0;background:#fff;display:flex;align-items:center;justify-content:center;z-index:9999;}
-.pass-box{padding:20px;border:1px solid #ccc;border-radius:8px;text-align:center;}
-#passInput{padding:8px;width:200px;margin:8px 0;}
-.err-pass{color:red;font-size:13px;display:none;}
-</style>
-</head>
-<body>
-<div class="pass-lock" id="lockWrap">
-    <div class="pass-box">
-        <h3>模型1 · 稳健波段</h3>
-        <p>请输入访问密码</p>
-        <input id="passInput" type="password" placeholder="输入密码">
-        <br>
-        <button class="btn" onclick="checkPass()">确认</button>
-        <div class="err-pass" id="passErr">密码不对，请重试</div>
-    </div>
-</div>
-
-<div id="mainWrap" style="display:none;">
-<h2>稳健波段选股 · 模型1</h2>
-<div class="ctrl-bar">
-    <div>
-        <span>流动性初选池：</span>
-        <label><input type="radio" name="liquid" value="1000" checked>前1000（默认）</label>
-        <label><input type="radio" name="liquid" value="none">不限制</label>
-    </div>
-    <div class="search-box">
-        <span>自选股</span>
-        <input id="stockInput" placeholder="输入代码/名称/拼音首字母">
-        <button class="btn" onclick="queryStock()">查询打分</button>
-    </div>
-</div>
-
-<div id="singleResult" class="card" style="display:none;">
-    <h3>单票打分结果</h3>
-    <div id="denyBlock"></div>
-    <div id="signalBlock"></div>
-    <table id="scoreTable"></table>
-</div>
-
-<div class="card">
-    <h3>选股池结果（当前池子：<span id="poolName">前1000</span>）</h3>
-    <table>
-        <thead>
-            <tr><th>代码</th><th>名称</th><th>总分</th><th>信号</th></tr>
-        </thead>
-        <tbody id="stockList">
-            {{stock_rows}}
-        </tbody>
-    </table>
-</div>
-
-<div style="margin-top:20px;color:#666;font-size:13px;">
-选股逻辑来自《均线理论》，形态识别以人工看图为准。本页面只做筛选，不构成投资建议。
-</div>
-</div>
-
-<script>
-const PASS = "zzly888";
-let stockDict = {{stock_json}};
-// 密码校验
-function checkPass(){
-    let v = document.getElementById("passInput").value.trim();
-    if(v === PASS){
-        localStorage.setItem("m1_pass_ok", "1");
-        document.getElementById("lockWrap").style.display="none";
-        document.getElementById("mainWrap").style.display="block";
-    }else{
-        document.getElementById("passErr").style.display="block";
-    }
-}
-// 自动读取缓存
-if(localStorage.getItem("m1_pass_ok") === "1"){
-    document.getElementById("lockWrap").style.display="none";
-    document.getElementById("mainWrap").style.display="block";
-}
-
-function getRadioVal(){
-    let r = document.querySelector('input[name="liquid"]:checked');
-    return r.value;
-}
-function queryStock(){
-    let v = document.getElementById("stockInput").value.trim();
-    if(!v) return;
-    let hit = null;
-    for(let k in stockDict){
-        let s = stockDict[k];
-        if(k === v || s.name === v || s.abbr === v.toUpperCase()){
-            hit = s; break;
-        }
-    }
-    if(!hit){
-        alert("未找到该股票，请核对代码/名称");
-        return;
-    }
-    let res = hit.score_result;
-    let denyDom = document.getElementById("denyBlock");
-    let sigDom = document.getElementById("signalBlock");
-    let tableDom = document.getElementById("scoreTable");
-    denyDom.innerHTML = "";
-    sigDom.innerHTML = "";
-    tableDom.innerHTML = "";
-    if(res.deny_list.length>0){
-        denyDom.innerHTML = "<div class='deny'>"+res.deny_list.join("<br>")+"</div>";
-    }
-    if(res.signal){
-        sigDom.innerHTML = "<div>"+res.signal+"</div>";
-    }
-    let tr = "<tr><th>打分项</th><th>得分</th><th>满分</th></tr>";
-    for(let it of res.items){
-        tr += `<tr><td>${it.name}</td><td>${it.score}</td><td>${it.max}</td></tr>`;
-    }
-    tr += `<tr><td><b>合计总分</b></td><td><b>${res.total}</b></td><td><b>100</b></td></tr>`;
-    tableDom.innerHTML = tr;
-    document.getElementById("singleResult").style.display="block";
-}
-// 回车触发（保留，给支持回车的浏览器）
-document.getElementById("stockInput").addEventListener("keydown",e=>{
-    if(e.key==="Enter") queryStock();
-})
-</script>
-</body>
-</html>
+产物：
+  dist/index.html                  当天默认池（内嵌数据，双击可看）
+  dist/data/all_YYYYMMDD.json      全市场当天结果（不限制池 + 自选股索引）
+  dist/data/bars.json              默认池日K（历史回看时懒加载）
+  dist/data/hist/YYYYMMDD.json     默认池历史日结果
 """
+import json, os, sys, time, traceback
+from datetime import datetime, timedelta
+from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
+
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
+import pandas as pd
+import server as SV
+import scanner as S
+import fundamentals as F
+from score_v2 import score_v2
+
+POOL_DEFAULT = int(os.environ.get("POOL_DEFAULT", 1000))   # 默认流动性池
+HIST_DAYS = int(os.environ.get("HIST_DAYS", 20))           # 默认池回看天数
+WORKERS = int(os.environ.get("WORKERS", 16))               # 取K线并发
+BARS_EMBED = 250                                           # 当天内嵌K线根数
+EMBED_ROWS = int(os.environ.get("EMBED_ROWS", 300))          # 只给总分前N名内嵌K线，其余懒加载
+BARS_HIST = 260                                            # 历史懒加载K线根数
+LIMIT = int(os.environ.get("TEST_LIMIT", 0))               # 本地自测限样本，0=不限
+DIST = ROOT / "dist"
+DISC_LAG = 45
+
+FINA_KEYS = ("报告期", "营收", "净利", "营收同比", "净利同比", "扣非同比", "ROE", "毛利率",
+             "净利率", "负债率", "现金含量")
+
+# GB2312 首字节区间 → 拼音首字母（常用字近似表，选股搜索够用）
+PY_RANGES = [
+    ("A", 0xB0A1, 0xB0C4), ("B", 0xB0C5, 0xB2C0), ("C", 0xB2C1, 0xB4ED),
+    ("D", 0xB4EE, 0xB6E9), ("E", 0xB6EA, 0xB7A1), ("F", 0xB7A2, 0xB8C0),
+    ("G", 0xB8C1, 0xB9FD), ("H", 0xB9FE, 0xBBF6), ("J", 0xBBF7, 0xBFA5),
+    ("K", 0xBFA6, 0xC0AB), ("L", 0xC0AC, 0xC2E7), ("M", 0xC2E8, 0xC4C2),
+    ("N", 0xC4C3, 0xC5B5), ("O", 0xC5B6, 0xC5BD), ("P", 0xC5BE, 0xC6D9),
+    ("Q", 0xC6DA, 0xC8BA), ("R", 0xC8BB, 0xC8F5), ("S", 0xC8F6, 0xCBF9),
+    ("T", 0xCBFA, 0xCDD9), ("W", 0xCDDA, 0xCEF3), ("X", 0xCEF4, 0xD1B8),
+    ("Y", 0xD1B9, 0xD4D0), ("Z", 0xD4D1, 0xD7F9),
+]
+
+
+def abbr(name):
+    """中文名转拼音首字母，非汉字原样保留"""
+    out = []
+    for ch in str(name):
+        if ch.isascii():
+            out.append(ch.upper())
+            continue
+        try:
+            b = ch.encode("gb2312")
+        except Exception:
+            continue
+        if len(b) != 2:
+            continue
+        code = b[0] * 256 + b[1]
+        for letter, lo, hi in PY_RANGES:
+            if lo <= code <= hi:
+                out.append(letter)
+                break
+    return "".join(out)
+
+
+def pack(bars):
+    return [[int(rec["day"].replace("-", "")),
+             round(float(rec["open"]), 2), round(float(rec["high"]), 2),
+             round(float(rec["low"]), 2), round(float(rec["close"]), 2),
+             round(float(rec["volume"]) / 1e4, 1)] for rec in bars]
+
+
+def score_row(sym, meta, df, fina):
+    r = S.analyse(df)
+    if not r:
+        return None
+    r["symbol"], r["code"], r["name"] = sym, meta.get("code"), meta.get("name")
+    mc = meta.get("mktcap")
+    r["mktcap"] = round(float(mc) / 10000, 1) if mc and not pd.isna(mc) else None
+    r["pe"], r["pb"], r["换手"] = meta.get("per"), meta.get("pb"), meta.get("turnoverratio")
+    r.update({k: fina.get(k) for k in FINA_KEYS})
+    sc = score_v2(r, fina)
+    r["总分"], r["分项"], r["信号"], r["否决"] = sc["总分"], sc["分项"], sc["信号"], sc["否决"]
+    row = SV.to_row(r)
+    row["基本面"] = sc["分项"].get("基本面")
+    row["扣非同比"] = fina.get("扣非同比")
+    return row
+
+
+def fina_at(periods, code, asof_day):
+    cut = (datetime.strptime(str(asof_day), "%Y%m%d") - timedelta(days=DISC_LAG)).strftime("%Y%m%d")
+    for p in periods.get(code, []):
+        if p.get("_rd", "") <= cut:
+            return {k: v for k, v in p.items() if not k.startswith("_")}
+    return {}
+
+
+def market_state():
+    """上证指数年线状态 → 市场结构 + 建议仓位"""
+    try:
+        df = S.get_kline("sh000001", n=500)
+        if df is None or len(df) < 260:
+            return {}
+        close = float(df["close"].iloc[-1])
+        ma60 = float(df["close"].rolling(60).mean().iloc[-1])
+        ma250 = float(df["close"].rolling(250).mean().iloc[-1])
+        prev250 = float(df["close"].rolling(250).mean().iloc[-21])
+        slope_up = ma250 > prev250
+        pct = round((close / float(df["close"].iloc[-2]) - 1) * 100, 2)
+        if close > ma250 and slope_up:
+            struc, pos, hint = "牛市结构", "可满仓", "年线之上且年线上行，持股为主"
+        elif close < ma250 and not slope_up:
+            struc, pos, hint = "熊市结构", "半仓以下", "年线之下且年线下行，只做反弹，不重仓"
+        elif close > ma250:
+            struc, pos, hint = "震荡偏强", "六成仓", "站上年线但年线未上行，控制回撤"
+        else:
+            struc, pos, hint = "震荡偏弱", "三成仓", "年线下方整理，站回年线再加仓"
+        return {"close": round(close, 2), "pct": pct, "ma60": round(ma60, 2),
+                "ma250": round(ma250, 2), "slope_up": bool(slope_up),
+                "structure": struc, "position": pos, "hint": hint}
+    except Exception:
+        return {}
+
 
 def main():
-    all_data = fetch_all_stock_data()
-    pool_codes = filter_liquid_pool(all_data, DEFAULT_LIQUID)
-    out_list = []
-    stock_export_dict = {}
-    for code in pool_codes:
-        d = all_data[code]
-        score_res = calc_single_score(d)
-        d["score_result"] = score_res
-        d["abbr"] = get_pinyin_abbr(d["name"])
-        stock_export_dict[code] = d
-        if len(score_res["deny_list"]) == 0 and score_res["total"] > 0:
-            out_list.append({
-                "code":code,
-                "name":d["name"],
-                "total":score_res["total"],
-                "signal":score_res["signal"]
-            })
-    row_html = ""
-    for item in out_list:
-        row_html += f"<tr><td>{item['code']}</td><td>{item['name']}</td><td>{item['total']}</td><td>{item['signal']}</td></tr>"
-    html_out = HTML_TEMPLATE.replace("{{stock_rows}}", row_html).replace("{{stock_json}}", json.dumps(stock_export_dict, ensure_ascii=False))
-    with open("index.html","w",encoding="utf-8") as f:
-        f.write(html_out)
-    print(f"✅ 构建完成，默认流动性池子：前{DEFAULT_LIQUID}，选出标的数量：{len(out_list)}")
+    t_start = time.time()
+    tg = SV.get_targets(10000)
+    if LIMIT:
+        tg = tg[:LIMIT]
+    print(f"全市场目标 {len(tg)} 只", flush=True)
+    pool_syms = {t["symbol"] for t in tg[:POOL_DEFAULT]}
+    codes = [t["symbol"][2:] for t in tg]
+    # 成交额（亿元）与流动性排名，便于页面解释"为什么没进池"
+    amt = {t.get("code"): t.get("amount") for t in tg}
+    rank = {t.get("code"): i + 1 for i, t in enumerate(tg)}
+
+    fmap = F.fetch_many(codes, chunk=60, workers=8)
+    periods = F.fetch_periods([t["symbol"][2:] for t in tg[:POOL_DEFAULT]], chunk=60, workers=6)
+    print(f"财务就绪 {round(time.time() - t_start)}s，开始取日K…", flush=True)
+
+    dfpool, all_rows, failed = {}, [], [0]
+
+    def work(t):
+        sym = t["symbol"]
+        try:
+            df = S.get_kline(sym, n=500)
+            if df is None or len(df) < 300:
+                failed[0] += 1
+                return None
+            row = score_row(sym, t, df, fmap.get(sym[2:], {}))
+            if not row:
+                return None
+            row["abbr"] = abbr(row.get("name") or "")
+            a = amt.get(row["code"])
+            row["成交额"] = round(float(a) / 1e8, 2) if a not in (None, "") else None
+            row["成交额排名"] = rank.get(row["code"])
+            return row, (df if sym in pool_syms else None)
+        except Exception:
+            failed[0] += 1
+            return None
+
+    done = 0
+    with ThreadPoolExecutor(max_workers=WORKERS) as ex:
+        for item in ex.map(work, tg):
+            done += 1
+            if item:
+                row, df = item
+                all_rows.append(row)
+                if df is not None:
+                    dfpool[row["symbol"]] = df
+            if done % 500 == 0:
+                print(f"  已处理 {done}/{len(tg)}，成功 {len(all_rows)}，{round(time.time() - t_start)}s",
+                      flush=True)
+
+    print(f"行情完成 {len(all_rows)} 只（失败 {failed[0]}），{round(time.time() - t_start)}s", flush=True)
+    if len(all_rows) < 100:
+        print("样本过少，放弃发布")
+        return 1
+
+    all_rows.sort(key=lambda r: -r["总分"])
+    today_str = str(all_rows[0]["date"]).replace("-", "")
+    today = int(today_str)
+
+    pool_rows = [r for r in all_rows if r["symbol"] in pool_syms]
+    bars = {r["symbol"]: pack(dfpool[r["symbol"]].tail(BARS_EMBED).to_dict("records"))
+            for r in pool_rows[:EMBED_ROWS] if r["symbol"] in dfpool}
+
+    try:
+        ref = S.get_kline("sh000001", n=500)
+        dates = ref["day"].tolist()[-HIST_DAYS:] if ref is not None and not ref.empty else []
+    except Exception:
+        dates = []
+    if not dates:
+        dates = sorted({d for df in dfpool.values() for d in df["day"].tolist()})[-HIST_DAYS:]
+    dates = [d for d in dates if d.replace("-", "") != today_str]
+
+    def one_day(d):
+        ymd = d.replace("-", "")
+        rows_d = []
+        for t in tg:
+            sym = t["symbol"]
+            if sym not in pool_syms or sym not in dfpool:
+                continue
+            try:
+                row = score_row(sym, t, dfpool[sym][dfpool[sym]["day"] <= d],
+                                fina_at(periods, sym[2:], ymd))
+                if row:
+                    rows_d.append(row)
+            except Exception:
+                continue
+        rows_d.sort(key=lambda r: -r["总分"])
+        return ymd, rows_d
+
+    hist_dates, hist_rows = [], {}
+    if dates:
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            for ymd, rd in ex.map(one_day, dates):
+                if len(rd) > 50:
+                    hist_dates.append(ymd)
+                    hist_rows[ymd] = rd
+    print(f"历史 {len(hist_dates)} 天完成，{round(time.time() - t_start)}s", flush=True)
+
+    # ---------------- 输出 ----------------
+    (DIST / "data" / "hist").mkdir(parents=True, exist_ok=True)
+
+    (DIST / "data" / "bars.json").write_text(json.dumps(
+        {r["symbol"]: pack(dfpool[r["symbol"]].tail(BARS_HIST).to_dict("records"))
+         for r in pool_rows if r["symbol"] in dfpool},
+        ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+
+    for ymd in hist_dates:
+        (DIST / "data" / "hist" / f"{ymd}.json").write_text(
+            json.dumps(hist_rows[ymd], ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+
+    (DIST / "data" / f"all_{today_str}.json").write_text(
+        json.dumps(all_rows, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+
+    payload = {"date": today, "rows": pool_rows, "bars": bars,
+               "history": sorted(hist_dates, reverse=True),
+               "pool_default": POOL_DEFAULT, "market": market_state(),
+               "built": time.strftime("%Y-%m-%d %H:%M")}
+    js = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    tpl = (ROOT / "report_template.html").read_text(encoding="utf-8")
+    (DIST / "index.html").write_text(tpl.replace("/*__PAYLOAD__*/ null", js), encoding="utf-8")
+
+    print(f"全市场 {len(all_rows)} 只，默认池 {len(pool_rows)} 只，"
+          f"通过 {sum(1 for r in pool_rows if not r['否决'])} 只，总耗时 {round(time.time() - t_start)}s",
+          flush=True)
+    return 0
+
 
 if __name__ == "__main__":
-    main()
+    try:
+        sys.exit(main())
+    except Exception:
+        traceback.print_exc()
+        sys.exit(1)

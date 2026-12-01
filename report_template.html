@@ -26,6 +26,9 @@
   .self{display:flex;align-items:center;gap:6px;border:1px solid #d6dcff;background:#f6f8ff;border-radius:8px;padding:3px 8px}
   .self span{font-size:12px;color:#2743c7;font-weight:600;white-space:nowrap}
   .self input{width:150px;border-color:#cdd6ff;padding:4px 7px;font-size:12px}
+  .self button{padding:5px 10px;border:0;border-radius:6px;background:var(--accent);color:#fff;
+               font-size:12px;font-weight:600;cursor:pointer;font-family:inherit;white-space:nowrap}
+  .self button:active{opacity:.85}
   .wrap{display:flex;gap:14px;padding:14px;align-items:flex-start}
   .left{flex:1;min-width:0}
   .right{width:420px;flex-shrink:0;position:sticky;top:60px}
@@ -103,7 +106,8 @@
     .wrap{padding:8px;gap:10px}
     .toolbar{padding:7px 9px;gap:8px}
     #dateSel{max-width:128px;font-size:11px}
-    .self input{width:96px}
+    .self input{width:88px}
+    .self button{padding:5px 8px}
     .pool{padding:2px 6px;gap:5px}
     td{padding:7px 5px;max-width:none}
     thead th{padding:7px 5px}
@@ -147,7 +151,8 @@
   </div>
   <div class="self">
     <span>自选股</span>
-    <input id="selfInput" placeholder="代码/名称/首字母，回车打分">
+    <input id="selfInput" placeholder="代码/名称/首字母" enterkeyhint="search">
+    <button id="selfBtn" type="button">打分</button>
   </div>
   <select id="dateSel" title="选择日期" style="display:none"></select>
   <input id="q" placeholder="代码 / 名称" style="width:120px">
@@ -537,9 +542,15 @@ if(HIST.length){
 }
 
 document.querySelectorAll('input[name="pool"]').forEach(el=>{ el.onchange = e => loadMode(e.target.value); });
+function runSelf(){
+  const v = $("#selfInput").value.trim();
+  if(v) searchSelf(v);
+}
+$("#selfBtn").addEventListener("click", runSelf);
 $("#selfInput").addEventListener("keydown", e=>{
-  if(e.key === "Enter"){ const v = e.target.value.trim(); if(v) searchSelf(v); }
+  if(e.key === "Enter"){ e.preventDefault(); runSelf(); }
 });
+$("#selfInput").addEventListener("search", runSelf);   // 部分手机输入法走 search 事件
 $("#q").oninput = render;
 $("#onlyPass").onchange = render;
 $("#onlySignal").onchange = render;
