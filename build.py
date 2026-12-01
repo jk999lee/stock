@@ -14,7 +14,7 @@
   dist/data/hist/YYYYMMDD.json     默认池历史日结果
 """
 import json, os, sys, time, traceback
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 
@@ -27,7 +27,7 @@ import fundamentals as F
 from score_v2 import score_v2
 
 POOL_DEFAULT = int(os.environ.get("POOL_DEFAULT", 1000))   # 默认流动性池
-HIST_DAYS = int(os.environ.get("HIST_DAYS", 20))           # 默认池回看天数
+HIST_DAYS = max(1, min(20, int(os.environ.get("HIST_DAYS", 10))))  # 默认池回看天数：默认10，硬上限20
 WORKERS = int(os.environ.get("WORKERS", 16))               # 取K线并发
 BARS_EMBED = 250                                           # 当天内嵌K线根数
 EMBED_ROWS = int(os.environ.get("EMBED_ROWS", 300))          # 只给总分前N名内嵌K线，其余懒加载
@@ -36,7 +36,14 @@ LIMIT = int(os.environ.get("TEST_LIMIT", 0))               # 本地自测限样�
 REALTIME = os.environ.get("REALTIME", "0") == "1"          # 盘中模式：只扫默认池、用当日未完成K线
 DIST = ROOT / "dist"
 DISC_LAG = 45
-TODAY = datetime.now().strftime("%Y-%m-%d")
+BJ = timezone(timedelta(hours=8))          # 所有时点一律按北京时间
+
+
+def bj_now():
+    return datetime.now(BJ)
+
+
+TODAY = bj_now().strftime("%Y-%m-%d")
 
 FINA_KEYS = ("报告期", "营收", "净利", "营收同比", "净利同比", "扣非同比", "ROE", "毛利率",
              "净利率", "负债率", "现金含量")
@@ -207,6 +214,12 @@ def market_state():
 
 def main():
     t_start = time.time()
+    bj = bj_now()
+    # 盘中任务如果被 Actions 排队拖到 15:00 之后才开跑，直接放弃发布，
+    # 避免把已经跑好的收盘结果覆盖成“盘中快照”
+    if REALTIME and bj.hour * 60 + bj.minute >= 15 * 60:
+        print(f"现在北京时间 {bj:%H:%M}，已过 15:00，盘中构建放弃发布（不覆盖收盘结果）", flush=True)
+        return 1
     # 盘中只取默认池（快），收盘版扫全市场
     tg = SV.get_targets(POOL_DEFAULT if REALTIME else 10000)
     if LIMIT:
@@ -263,7 +276,8 @@ def main():
         return 1
 
     all_rows.sort(key=lambda r: -r["总分"])
-    today_str = str(all_rows[0]["date"]).replace("-", "")
+    # 当日日期按全池最新交易日取，避免榜首停牌/数据滞后时把整页日期标错
+    today_str = max(str(r["date"]) for r in all_rows).replace("-", "")
     today = int(today_str)
 
     pool_rows = [r for r in all_rows if r["symbol"] in pool_syms]
@@ -320,8 +334,10 @@ def main():
         (DIST / "data" / "hist" / f"{ymd}.json").write_text(
             json.dumps(hist_rows[ymd], ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
 
-    (DIST / "data" / f"all_{today_str}.json").write_text(
-        json.dumps(all_rows, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    # 全市场结果只有收盘版才写：盘中只扫了前1000，写出来会被页面当成“全A股”
+    if not REALTIME:
+        (DIST / "data" / f"all_{today_str}.json").write_text(
+            json.dumps(all_rows, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
 
     # 自选股搜索索引：当日全市场（盘中则池内 + 上一版收盘全市场兜底）
     prev_ok = True
@@ -355,8 +371,8 @@ def main():
     payload = {"date": today, "rows": pool_rows, "bars": bars,
                "history": sorted(hist_dates, reverse=True),
                "pool_default": POOL_DEFAULT, "market": market_state(),
-               "realtime": REALTIME, "rt_time": time.strftime("%H:%M"),
-               "built": time.strftime("%Y-%m-%d %H:%M")}
+               "realtime": REALTIME, "rt_time": bj_now().strftime("%H:%M"),
+               "built": bj_now().strftime("%Y-%m-%d %H:%M")}
     js = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     tpl = (ROOT / "report_template.html").read_text(encoding="utf-8")
     (DIST / "index.html").write_text(tpl.replace("/*__PAYLOAD__*/ null", js), encoding="utf-8")

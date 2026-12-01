@@ -1,6 +1,18 @@
 # -*- coding: utf-8 -*-
-"""v2 打分卡：趋势20 / 均线结构18 / 买点形态22 / 量价12 / 基本面28 = 100，另加一票否决。"""
+"""v2 打分卡：趋势20 / 均线结构18 / 买点形态22 / 量价12 / 基本面28 = 100，另加一票否决。
+
+口径补记（与《稳健波段选股体系说明》一致）：
+- 量价 12 = 量比合适 5 + 非天量 3 + 形态放量 4；无形态时把 4 换成基础分 2。
+- 年线下行反压只在 250 日线斜率小于 0 时否决，走平不否决也不加分。
+- 量比缺失时不判缩量、不判天量，量比相关分与非天量分都不给。
+"""
+import math
+
 from fundamentals import fina_score
+
+
+def _has(v):
+    return v is not None and not (isinstance(v, float) and math.isnan(v))
 
 
 def score_v2(r, f=None):
@@ -14,7 +26,8 @@ def score_v2(r, f=None):
         t += 12; why.append("年线托底")
     elif r["年线上行"]:
         t += 7; why.append("年线上行")
-    else:
+    # 只有年线斜率小于 0 才算“下行反压”；走平（斜率 = 0）不否决、也不给这档分
+    if r["ma250_slope"] < 0:
         veto.append("年线下行反压")
     if r["ma120_slope"] > 0:
         t += 4
@@ -56,20 +69,25 @@ def score_v2(r, f=None):
         b += 3; why.append("经典组合")
     sub["买点"] = min(22, b)
 
-    # ---- 量价 12
+    # ---- 量价 12：量比合适 5 / 缩量 2 + 非天量 3 + 形态放量 4；无形态改给基础分 2
     v = 0
-    vr = r["vr"] or 0
-    if 1.2 <= vr <= 3:
-        v += 5
-    elif vr < 1.2:
-        v += 2
-    if r["天量"]:
+    vr = r["vr"]
+    has_vr = _has(vr)
+    if has_vr:
+        if 1.2 <= vr <= 3:
+            v += 5
+        elif vr < 1.2:
+            v += 2
+        if r["天量"]:
+            veto.append("天量滞涨")
+        else:
+            v += 3
+    elif r["天量"]:
         veto.append("天量滞涨")
+    if r["W突破"] or r["麻花结"]:
+        if has_vr and vr >= 1.5:
+            v += 4
     else:
-        v += 3
-    if (r["W突破"] or r["麻花结"]) and vr >= 1.5:
-        v += 4
-    elif not (r["W突破"] or r["麻花结"]):
         v += 2
     sub["量价"] = min(12, v)
 

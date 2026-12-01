@@ -258,9 +258,17 @@ const isSig = s => SIG_KEYS.some(k => s.indexOf(k) >= 0);
 
 async function ensureAll(){
   if(ALL) return ALL;
-  ALL = await (await fetch("data/all_" + D.date + ".json")).json();
-  ALL.sort((a,b)=>b.总分-a.总分);
-  return ALL;
+  for(const p of ["data/all_" + D.date + ".json", "data/all_latest.json"]){
+    try{
+      const resp = await fetch(p);
+      if(!resp.ok) continue;
+      const d = await resp.json();
+      if(Array.isArray(d) && d.length){
+        ALL = d; ALL.sort((a,b)=>b.总分-a.总分); return ALL;
+      }
+    }catch(e){}
+  }
+  ALL = null; return null;
 }
 async function ensureBars(){
   if(BARS) return BARS;
@@ -493,38 +501,38 @@ async function searchSelf(q){
 
 /* ---------- 池子 / 历史 切换 ---------- */
 function headText(){
-  $("#hdr-date").textContent = (state.mode==="all" ? "全市场" : (state.asof===D.date?"当日":"历史回看"))
-    + " · " + dstr(state.asof) + " · " + state.rows.length + " 只";
+  let base;
+  if(state.mode === "all") base = "全市场 · " + dstr(D.date);
+  else if(+state.asof === +D.date) base = dstr(D.date) + dateSuffix();
+  else base = "历史回看 · " + dstr(state.asof);
+  $("#hdr-date").textContent = base + " · " + state.rows.length + " 只";
 }
 
 async function loadMode(mode){
   if(loading) return;
-  if(mode === "all" && D.realtime){
-    const tip = $("#lball");
-    tip.title = "盘中版只扫前1000，收盘版才有全市场";
-    document.querySelector('input[name="pool"][value="1000"]').checked = true;
-    $("#cnt").textContent = "盘中版只扫前1000；全市场请在收盘版查看";
-    return;
-  }
   state.mode = mode;
   $("#lb1000").classList.toggle("on", mode!=="all");
   $("#lball").classList.toggle("on", mode==="all");
   if(mode==="all"){
     loading = true;
     $("#cnt").textContent = "加载全市场…";
-    try{
-      await ensureAll();
-      state.rows = ALL; state.cap = 300;
-      $("#onlyPass").checked = true;
-      $("#dateSel").disabled = true;
-      $("#poolName").textContent = "不限制（全A股当天）";
-      state.sel = null;
-      render(); headText();
-      const top = ALL.find(x=>!x.否决.length);
-      if(top) open(top.symbol);
-    }catch(e){
-      $("#cnt").textContent = "全市场数据未生成，需先跑一次 Action";
+    const allRows = await ensureAll();
+    if(!allRows){
+      loading = false;
+      state.mode = "pool";
+      $("#lball").classList.remove("on"); $("#lb1000").classList.add("on");
+      document.querySelector('input[name="pool"][value="1000"]').checked = true;
+      $("#cnt").textContent = "当日全市场结果还没生成（收盘 15:40 构建后才有），先看前" + (D.pool_default||1000) + "池";
+      return;
     }
+    state.rows = allRows; state.cap = 300; state.asof = D.date;
+    $("#onlyPass").checked = true;
+    $("#dateSel").disabled = true;
+    $("#poolName").textContent = "不限制（全A股 " + dstr(D.date) + "）";
+    state.sel = null;
+    render(); headText();
+    const top = allRows.find(x=>!x.否决.length);
+    if(top) open(top.symbol);
     loading = false;
   }else{
     state.rows = D.rows; state.cap = 300;
@@ -564,36 +572,85 @@ function finishLoad(){
 }
 
 /* ---------- 初始化 ---------- */
-if(D.realtime){
-  const rt = $("#rtTag");
-  rt.style.display = "";
-  rt.textContent = "盘中 " + (D.rt_time || "") + " · 未收盘";
-  const lab = $("#lball");
-  lab.style.opacity = ".45";
-  lab.title = "盘中版只扫前1000，收盘版才有全市场";
-  const allInp = document.querySelector('input[name="pool"][value="all"]');
-  if(allInp) allInp.disabled = true;
+/* 北京时间时钟：页面是静态的，时点判断必须放在客户端按当前时间算 */
+function bjTime(){
+  const t = new Date(Date.now() + 8 * 3600 * 1000);
+  return {h:t.getUTCHours(), m:t.getUTCMinutes(), s:t.getUTCSeconds(),
+          w:t.getUTCDay(), mins:t.getUTCHours()*60 + t.getUTCMinutes(),
+          ymd:t.getUTCFullYear()*10000 + (t.getUTCMonth()+1)*100 + t.getUTCDate()};
 }
+function marketStatus(t){
+  if(t.w === 0 || t.w === 6) return {txt:"休市", hot:false};
+  if(t.mins < 9*60+30) return {txt:"未开盘", hot:false};
+  if(t.mins < 11*60+30) return {txt:"盘中", hot:true};
+  if(t.mins < 13*60) return {txt:"午间休市", hot:false};
+  if(t.mins < 15*60) return {txt:"盘中", hot:true};
+  return {txt:"已收盘", hot:false};
+}
+function clockTag(){
+  const t = bjTime(), st = marketStatus(t), rt = $("#rtTag");
+  rt.style.display = "";
+  rt.textContent = PAD(t.h) + ":" + PAD(t.m) + ":" + PAD(t.s) + " · " + st.txt;
+  rt.style.color = st.hot ? "#a35b00" : "#59616e";
+  rt.style.borderColor = st.hot ? "#f1cf8a" : "#e2e6ee";
+  rt.style.background = st.hot ? "#fffaf0" : "#f6f7f9";
+  rt.title = "当前北京时间；页面数据构建于 " + (D.built || "—");
+}
+/* 日期后缀：当日 10:45 后到 15:40 前 = 盘中；15:40 后到 24:00 = 盘后；其余只显示日期 */
+function dateSuffix(){
+  const t = bjTime();
+  if(+D.date !== t.ymd) return "";
+  if(t.mins >= 15*60+40) return D.realtime ? "（今日 · 盘中）" : "（今日 · 盘后）";
+  if(t.mins >= 10*60+45) return "（今日 · 盘中）";
+  return "";
+}
+function renderDates(){
+  const sel = $("#dateSel");
+  if(!HIST.length) return;
+  const cur = sel.value || String(D.date);
+  sel.innerHTML = `<option value="${D.date}">${dstr(D.date)}${dateSuffix()}</option>` +
+    HIST.filter(d => +d !== +D.date).map(d => `<option value="${d}">${dstr(+d)}</option>`).join("");
+  sel.value = cur;
+}
+
 const mk = D.market || {};
+const nowMin = bjTime().mins;
 if(mk.structure){
+  const stale = D.realtime && nowMin >= 15*60+40;
+  const tipSpan = D.realtime
+    ? (stale
+        ? `<span style="color:#c2410c">收盘构建还没跑完，当前仍是盘中快照（构建于 ${D.built||"—"}）</span>`
+        : `<span style="color:#c2410c">盘中按未完成K线计算，量比/量能类信号仅参考</span>`)
+    : "";
   $("#mkt").innerHTML = `<span>大盘：<b>${mk.structure}</b></span>
     <span>上证 ${mk.close}（${mk.pct>=0?"+":""}${mk.pct}%）</span>
     <span>年线 ${mk.ma250} <b>${mk.slope_up?"上行":"下行"}</b></span>
     <span>建议仓位：<b>${mk.position}</b></span>
-    <span style="color:#a98a55">${mk.hint||""}</span>`
-    + (D.realtime ? '<span style="color:#c2410c">盘中按未完成K线计算，量比/量能类信号仅参考</span>' : '');
+    <span style="color:#a98a55">${mk.hint||""}</span>${tipSpan}`;
 }else{ $("#mkt").style.display="none"; }
 
 if(HIST.length){
   const sel = $("#dateSel");
   sel.style.display = "";
-  const tag = D.realtime ? "盘中" : "收盘";
-  sel.innerHTML = `<option value="${D.date}">${dstr(D.date)}（今日 · ${tag}）</option>` +
-    HIST.filter(d => +d !== D.date).map(d => `<option value="${d}">${dstr(+d)}</option>`).join("");
+  sel.title = "页面数据构建于 " + (D.built || "—");
+  renderDates();
   sel.onchange = e => loadDay(e.target.value);
 }
 
 document.querySelectorAll('input[name="pool"]').forEach(el=>{ el.onchange = e => loadMode(e.target.value); });
+
+/* 时钟每秒走，日期后缀变化时才重建下拉，避免下拉框被反复刷新 */
+let lastSuffix = dateSuffix();
+clockTag();
+setInterval(()=>{
+  clockTag();
+  const sfx = dateSuffix();
+  if(sfx !== lastSuffix){
+    lastSuffix = sfx;
+    if(HIST.length) renderDates();
+    if(state.mode !== "all") headText();
+  }
+}, 1000);
 function runSelf(){
   const v = $("#selfInput").value.trim();
   if(v) searchSelf(v);

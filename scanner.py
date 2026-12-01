@@ -146,13 +146,12 @@ def analyse(df):
                         xiao = True
     r["小三角"] = xiao
 
-    # ---- 麻花结：5上穿15、15在中间、30下行、放量大阳
+    # ---- 麻花结：5上穿15、15在中间、30下行、放量大阳（严格按说明表5四条，不加额外前置条件）
     mahua = bool(
         last["ma5"] > last["ma15"] > last["ma30"]
         and df["ma30"].iloc[-1] < df["ma30"].iloc[-6]
         and last["pct"] >= 5
         and r["vr"] >= 3
-        and df["ma5"].iloc[-3] <= df["ma15"].iloc[-3]
     )
     r["麻花结"] = mahua
 
