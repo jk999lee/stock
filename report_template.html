@@ -403,17 +403,25 @@ function draw(r){
 }
 
 /* ---------- 自选股单票打分 ---------- */
-function matchOne(q){
-  const rows = ALL || D.rows;
+let SEARCH = null;
+async function ensureSearch(){
+  if(SEARCH) return SEARCH;
+  try{ SEARCH = await (await fetch("data/search_latest.json")).json(); }
+  catch(e){ SEARCH = (D.rows || []).slice(); }
+  if(!SEARCH || !SEARCH.length) SEARCH = (D.rows || []).slice();
+  return SEARCH;
+}
+
+function matchIn(list, q){
+  if(!list || !list.length) return null;
   const up = q.toUpperCase();
-  for(const r of rows){
-    if(String(r.code) === q) return r;
-    if(r.name === q) return r;
+  for(const r of list){
+    if(String(r.code) === q || r.name === q) return r;
   }
   let hitAbs = null, hit = null;
-  for(const r of rows){
-    if((r.abbr||"") === up){ if(!hitAbs || r.总分 > hitAbs.总分) hitAbs = r; continue; }
-    if(!hit && ((r.name||"").indexOf(q) >= 0 || String(r.code).indexOf(q) === 0)) hit = r;
+  for(const r of list){
+    if((r.abbr || "") === up){ if(!hitAbs || r.总分 > hitAbs.总分) hitAbs = r; continue; }
+    if(!hit && ((r.name || "").indexOf(q) >= 0 || String(r.code).indexOf(q) === 0)) hit = r;
   }
   return hitAbs || hit;
 }
@@ -421,30 +429,34 @@ function matchOne(q){
 async function searchSelf(q){
   $("#single").style.display = "block";
   $("#s-veto").innerHTML = '<span style="color:var(--sub)">打分中…</span>';
-  if(!ALL && !matchOne(q)){ try{ await ensureAll(); }catch(e){} }
-  const r = matchOne(q);
+  let r = null;
+  try{ r = matchIn(await ensureSearch(), q); }catch(e){}
+  if(!r) r = matchIn(state.rows, q);
+  if(!r) r = matchIn(D.rows, q);
   if(!r){
     $("#s-name").textContent = "未找到";
     $("#s-code").textContent = q;
     $("#s-score").textContent = "";
     $("#s-veto").innerHTML = D.realtime
-      ? '<span class="veto">盘中版只收录前1000成交额池内个股；查全市场请用收盘版</span>'
+      ? '<span class="veto">没找到这只票：指数/基金/新股可能不在收录范围；也可稍后收盘版再试</span>'
       : '<span class="veto">没有匹配到这只票（支持代码、全称、拼音首字母）</span>';
     $("#s-sig").innerHTML = ""; $("#s-sub").innerHTML = ""; $("#s-kv").innerHTML = "";
     return;
   }
   const sb = r.分项 || {};
   const cls = r.pct>=0?"up":"down";
-  $("#s-name").textContent = r.name || r.code;
-  $("#s-code").textContent = r.code + " · " + r.date;
-  $("#s-score").innerHTML = `<span class="${cls}">${fmt(r.close)} ${r.pct>=0?"+":""}${fmt(r.pct)}%</span>　<b>${r.总分}</b>/100`;
   const inPool = (D.rows || []).some(x => x.symbol === r.symbol);
-  const poolTip = inPool ? ""
-    : `<div class="veto">未进入前${D.pool_default||1000}成交额池：成交额排名 #${r.成交额排名||"—"}`
-      + `，池子门槛约 #${D.pool_default||1000}。不是漏算，是流动性过滤；看它请切「不限制」。</div>`;
-  $("#s-veto").innerHTML = poolTip + (r.否决.length
-    ? '<div class="veto">否决项：' + r.否决.join("、") + '</div>'
-    : '<div class="pass">无否决项，全部通过</div>');
+  const dayGap = !!(r.date && r.date.replace(/-/g,"") !== String(state.asof));
+  const tips = [];
+  if(!inPool) tips.push(`未进入前${D.pool_default||1000}成交额池：成交额排名 #${r.成交额排名||"—"}，池子门槛约 #${D.pool_default||1000}。不是漏算，是流动性过滤；看它请切「不限制」。`);
+  if(dayGap) tips.push(`该股分数取的是 ${r.date} 口径，和你当前查看的 ${dstr(state.asof)} 不同（榜单当日没有它，故用最近一期）。`);
+  $("#s-name").textContent = r.name || r.code;
+  $("#s-code").textContent = r.code + " · " + (r.date || "");
+  $("#s-score").innerHTML = `<span class="${cls}">${fmt(r.close)} ${r.pct>=0?"+":""}${fmt(r.pct)}%</span>　<b>${r.总分}</b>/100`;
+  $("#s-veto").innerHTML = (tips.length ? '<div class="veto">' + tips.join("<br>") + '</div>' : "")
+    + (r.否决.length
+       ? '<div class="veto">否决项：' + r.否决.join("、") + '</div>'
+       : '<div class="pass">无否决项，全部通过</div>');
   const sigs = r.信号.filter(s=>["年线托底","年线上行","多头排列","金融类"].indexOf(s)<0);
   $("#s-sig").innerHTML = sigs.length
     ? '<span style="color:var(--sub)">买点信号：</span>' + sigs.map(s=>`<span class="chip">${s}</span>`).join("")
@@ -464,7 +476,7 @@ async function searchSelf(q){
     ["ROE/毛利", `${val(r.ROE,"%")} / ${val(r.毛利率,"%")}`],
     ["买入参考", `15日线 ${fmt(r.ma15)}，区间 ${fmt(r.ma15*0.98)} — ${fmt(r.ma15*1.02)}`],
     ["止损", `30日线 ${fmt(r.ma30)} 减仓 / 60日线 ${fmt(r.ma60)} 清仓`],
-    ["年线", `${fmt(r.ma250)} ${r.年线上行?"上行":"下行"}`]
+    ["年线", fmt(r.ma250) + "　" + (r.年线上行 ? '<span style="color:#17995a">上行</span>' : '<span style="color:var(--warn)">下行</span>')]
   ].map(([k,v])=>`<div class="k">${k}</div><div class="v">${v}</div>`).join("");
 }
 

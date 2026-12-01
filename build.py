@@ -110,6 +110,42 @@ def patch_today(df, sym, today):
     import pandas as _pd
     return _pd.concat([df, _pd.DataFrame([bar])], ignore_index=True)
 
+
+def gh_pages_base():
+    """从 Actions 环境推出 Pages 根地址；本地跑则返回空"""
+    owner = (os.environ.get("GITHUB_REPOSITORY_OWNER") or "").lower()
+    repo = (os.environ.get("GITHUB_REPOSITORY") or "").split("/")[-1]
+    if not owner or not repo:
+        return ""
+    if repo.lower() == f"{owner}.github.io":
+        return f"https://{owner}.github.io"
+    return f"https://{owner}.github.io/{repo}"
+
+
+def load_prev_index():
+    """盘中：读上一版全市场结果，作为自选股搜索的兜底索引"""
+    p = os.environ.get("PREV_INDEX", "")
+    if p and Path(p).exists():
+        try:
+            return json.loads(Path(p).read_text(encoding="utf-8"))
+        except Exception:
+            return []
+    base = gh_pages_base()
+    if not base:
+        return []
+    for name in ("search_latest.json", "all_latest.json"):
+        txt = S._get(base + "/data/" + name, retry=2)
+        if not txt:
+            continue
+        try:
+            data = json.loads(txt)
+        except Exception:
+            continue
+        if isinstance(data, list) and data:
+            print(f"  自选股索引：沿用上一版 {len(data)} 只", flush=True)
+            return data
+    return []
+
 def pack(bars):
     return [[int(rec["day"].replace("-", "")),
              round(float(rec["open"]), 2), round(float(rec["high"]), 2),
@@ -287,6 +323,25 @@ def main():
 
     (DIST / "data" / f"all_{today_str}.json").write_text(
         json.dumps(all_rows, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+
+    # 自选股搜索索引：当日全市场（盘中则池内 + 上一版收盘全市场兜底）
+    search_rows = [dict(r) for r in pool_rows]
+    if REALTIME:
+        seen = {r["code"] for r in pool_rows}
+        for r in load_prev_index():
+            if r.get("code") and r["code"] not in seen:
+                r2 = dict(r)
+                r2["stale"] = True
+                r2.setdefault("abbr", abbr(r2.get("name") or ""))
+                search_rows.append(r2)
+                seen.add(r2["code"])
+    (DIST / "data" / f"search_{today_str}.json").write_text(
+        json.dumps(search_rows, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    (DIST / "data" / "search_latest.json").write_text(
+        json.dumps(search_rows, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    if not REALTIME:
+        (DIST / "data" / "all_latest.json").write_text(
+            json.dumps(all_rows, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
 
     payload = {"date": today, "rows": pool_rows, "bars": bars,
                "history": sorted(hist_dates, reverse=True),
