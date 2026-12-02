@@ -34,7 +34,7 @@ EMBED_ROWS = int(os.environ.get("EMBED_ROWS", 300))          # 只给总分前N�
 BARS_HIST = 260                                            # 历史懒加载K线根数
 LIMIT = int(os.environ.get("TEST_LIMIT", 0))               # 本地自测限样本，0=不限
 REALTIME = os.environ.get("REALTIME", "0") == "1"          # 盘中模式：只扫默认池、用当日未完成K线
-VERSION = "2026-12-01c"      # 构建版本号，日志第一行会打出来，便于确认仓库里跑的是不是最新代码
+VERSION = "2026-12-02"      # 构建版本号，日志第一行会打出来，便于确认仓库里跑的是不是最新代码
 DIST = ROOT / "dist"
 DISC_LAG = 45
 BJ = timezone(timedelta(hours=8))          # 所有时点一律按北京时间

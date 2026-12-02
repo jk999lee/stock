@@ -6,7 +6,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>模型1 · 稳健波段</title>
 <style>
-  :root{--bg:#f5f6f8;--card:#fff;--line:#e6e8ec;--txt:#1f2329;--sub:#6b7280;
+  :root{--lab:148px;--bg:#f5f6f8;--card:#fff;--line:#e6e8ec;--txt:#1f2329;--sub:#6b7280;
         --up:#d8342b;--down:#17995a;--accent:#2f5cff;--warn:#c2410c;}
   *{box-sizing:border-box}
   body{margin:0;background:var(--bg);color:var(--txt);font-size:13px;
@@ -87,17 +87,18 @@
   .tbl-title b{font-size:13px}
   .tbl-title span{font-size:11px;color:var(--sub)}
   #single{display:none}
-  .subtab{width:auto;min-width:190px;max-width:300px;border-collapse:collapse;margin-top:8px;font-variant-numeric:tabular-nums}
-  .subtab td,.subtab th{border-bottom:1px solid #f1f3f6;padding:5px 6px;font-size:12px}
-  .subtab th{color:var(--sub);font-weight:500;text-align:left}
-  .subtab td.n{text-align:left;padding-left:16px;width:120px}   /* 得分紧跟名称，不再甩到最右 */
-  .subtab th:last-child{width:120px;text-align:left;padding-left:16px}
-  /* 单票面板：左侧文字，右侧K线缩略图 */
-  .d-grid{display:flex;gap:16px;align-items:flex-start;margin-top:8px}
+  /* 单票面板：左侧文字，右侧K线缩略图。左侧两段用同一个网格，得分列与明细值天然对齐 */
+  .sg{display:grid;grid-template-columns:var(--lab) minmax(0,1fr);align-items:baseline;font-variant-numeric:tabular-nums}
+  .sg .k{color:var(--sub);padding:5px 0;border-bottom:1px solid #f1f3f6;font-size:12px}
+  .sg .v{padding:5px 0;border-bottom:1px solid #f1f3f6;font-size:12px;word-break:break-all}
+  .sg .k.hd,.sg .v.hd{color:var(--sub);font-weight:500;border-bottom:1px solid #e6e8ec}
+  .sg.kv2{margin-top:10px}
+  .sg.kv2 .k,.sg.kv2 .v{border-bottom:0;padding:3px 0}
+  .d-grid{display:flex;gap:16px;align-items:stretch;margin-top:8px}
   .d-main{flex:1 1 auto;min-width:0}
-  .d-chart{flex:0 0 auto;width:42%;max-width:400px;min-width:250px}
-  #sChart{display:block;width:100%;height:230px}
-  .d-chart .legend{padding:2px 0 0;font-size:10px;gap:7px}
+  .d-chart{flex:0 0 auto;width:42%;max-width:430px;min-width:250px;display:flex;flex-direction:column}
+  #sChart{display:block;width:100%;flex:1 1 auto;min-height:240px;height:100%}
+  .d-chart .legend{padding:2px 0 0;font-size:10px;gap:7px;flex:none}
   .pick{margin-top:8px;border:1px solid var(--line);border-radius:8px;overflow:hidden}
   .pick .hd{padding:6px 10px;background:#f7f9fc;color:var(--sub);font-size:11px;border-bottom:1px solid var(--line)}
   .pick table{width:100%;border-collapse:collapse}
@@ -148,10 +149,10 @@
     .kv{grid-template-columns:74px 1fr;font-size:12px}
     .mkt{padding:6px 10px;font-size:11px}
     .d-grid{flex-direction:column;gap:10px}
-    .d-chart{width:100%;max-width:none;min-width:0}
-    #sChart{height:168px}
-    .subtab{width:100%;max-width:none}
-    .subtab td.n{padding-left:12px}
+    .d-chart{width:100%;max-width:none;min-width:0;flex:none}
+    #sChart{height:190px;min-height:190px;flex:none}
+    .sg{--lab:104px}
+    .sg .k,.sg .v{font-size:12px}
     #q{width:92px}
     .self{gap:5px;padding:3px 6px}
   }
@@ -205,10 +206,11 @@
       <div class="d-body">
         <div id="s-veto"></div>
         <div id="s-sig" class="sigline"></div>
-        <div class="d-grid">
+        <div class="pick" id="s-pick" style="display:none"></div>
+        <div class="d-grid" id="s-dgrid">
           <div class="d-main">
-            <table class="subtab" id="s-sub"></table>
-            <div id="s-kv" class="kv" style="margin-top:10px"></div>
+            <div class="sg" id="s-sub"></div>
+            <div class="sg kv2" id="s-kv"></div>
           </div>
           <div class="d-chart">
             <canvas id="sChart"></canvas>
@@ -450,18 +452,44 @@ function drawChart(cv, bars, emptyTip){
 
 function draw(r){ drawChart($("#chart"), barsFor(r.symbol)); }
 
-/* 自选股面板里的缩略图：缓存里没有K线时，退化成四条关键均线的文字 */
+/* 自选股面板里的缩略图：有K线就画K线；没有（池外票）就画"关键均线阶梯"，把整块区域填满 */
+function levelLadder(cv, r, tip){
+  const ctx = cv.getContext("2d"), dpr = window.devicePixelRatio||1;
+  const w = cv.clientWidth||360, h = cv.clientHeight||240;
+  cv.width = w*dpr; cv.height = h*dpr; ctx.setTransform(dpr,0,0,dpr,0,0); ctx.clearRect(0,0,w,h);
+  let lv = [["年线", r.ma250], ["60日线", r.ma60], ["30日线", r.ma30], ["15日线", r.ma15], ["现价", r.close]]
+    .filter(x => x[1] !== null && x[1] !== undefined && !isNaN(x[1]));
+  if(!lv.length) return;
+  lv.sort((a,b)=>b[1]-a[1]);                      // 按价格从高到低排，等距摆放，避免挤成一团
+  const top = 34, bot = h-26, padL = 52, padR = 62;
+  const gap = lv.length>1 ? (bot-top)/(lv.length-1) : 0;
+  ctx.font = "11px -apple-system,PingFang SC,sans-serif";
+  lv.forEach(([name, v], i) => {
+    const y = top + gap*i;
+    const isNow = name === "现价";
+    ctx.strokeStyle = isNow ? "#c2410c" : "#e2e7ef";
+    ctx.setLineDash(isNow ? [] : [4,3]);
+    ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(w-padR, y); ctx.stroke(); ctx.setLineDash([]);
+    ctx.fillStyle = "#8a919e"; ctx.fillText(name, 8, y+3);
+    ctx.fillStyle = isNow ? "#c2410c" : "#1f2329"; ctx.font = (isNow?"600 ":"")+"12px -apple-system,PingFang SC,sans-serif";
+    ctx.fillText(fmt(v), padL+6, y+3);
+    const d = r.close ? (v/r.close-1)*100 : 0;
+    ctx.fillStyle = isNow ? "#8a919e" : (d>0 ? "#d8342b" : (d<0 ? "#17995a" : "#8a919e"));
+    ctx.fillText(isNow ? "0.0%" : ((d>0?"+":"")+d.toFixed(1)+"%"), w-padR+6, y+3);
+    ctx.font = "11px -apple-system,PingFang SC,sans-serif";
+  });
+  ctx.fillStyle = "#8a919e"; ctx.font = "10px -apple-system,PingFang SC,sans-serif";
+  ctx.fillText(tip || "没有K线缓存，只列关键均线位置（按价格排列）", 8, 16);
+  ctx.fillText("距现价", w-padR+6, 16);
+}
+
 function drawSel(r){
   const cv = $("#sChart"); if(!cv) return;
   const bars = barsFor(r.symbol);
-  drawChart(cv, bars, "这只票的K线没随页携带（只缓存前1000池），下面是关键均线位置");
-  if(!bars || bars.length < 5){
-    const ctx = cv.getContext("2d"), dpr = window.devicePixelRatio||1;
-    ctx.setTransform(dpr,0,0,dpr,0,0);
-    ctx.fillStyle="#1f2329"; ctx.font="12px -apple-system,PingFang SC,sans-serif";
-    const rows = [["15日线", r.ma15], ["30日线", r.ma30], ["60日线", r.ma60], ["年线", r.ma250], ["现价", r.close]];
-    rows.forEach(([k,v],i)=>{ ctx.fillStyle="#6b7280"; ctx.fillText(k, 8, 46+i*20);
-      ctx.fillStyle="#1f2329"; ctx.fillText(fmt(v), 70, 46+i*20); });
+  if(bars && bars.length >= 5){
+    drawChart(cv, bars, "");
+  }else{
+    levelLadder(cv, r);
   }
 }
 
@@ -469,7 +497,13 @@ function drawSel(r){
 let SEARCH = null;
 async function grabJSON(paths){
   for(const p of paths){
-    try{ const d = await (await fetch(p)).json(); if(Array.isArray(d) && d.length) return d; }catch(e){}
+    for(let k=0;k<2;k++){
+      try{
+        const u = p + (k ? ("?t=" + Date.now()) : "");     // 第二次绕缓存，手机端缓存旧文件很常见
+        const d = await (await fetch(u, {cache:"no-store"})).json();
+        if(Array.isArray(d) && d.length) return d;
+      }catch(e){}
+    }
   }
   return null;
 }
@@ -543,11 +577,15 @@ function renderPick(q, list){
   $("#s-sig").innerHTML = ""; $("#s-kv").innerHTML = "";
   const cv = $("#sChart");
   if(cv){ const ctx = cv.getContext("2d"); ctx.setTransform(1,0,0,1,0,0); ctx.clearRect(0,0,cv.width,cv.height); }
-  $("#s-sub").innerHTML = '<tr><th>名称</th><th>代码</th><th style="text-align:left;padding-left:16px">总分</th></tr>' +
-    list.map(r=>`<tr data-code="${r.code}"><td>${r.name || "—"}</td><td style="color:var(--sub)">${r.code}</td>`
-      + `<td class="n"><b>${r.总分}</b></td></tr>`).join("");
-  showChart(false);
-  $("#s-sub").querySelectorAll("tr[data-code]").forEach(tr=>{
+  $("#s-sub").innerHTML = "";
+  const dg = $("#s-dgrid"); if(dg) dg.style.display = "none";
+  const pk = $("#s-pick");
+  pk.style.display = "";
+  pk.innerHTML = '<div class="hd">下面这 ' + list.length + ' 只的首字母都是 “' + q.toUpperCase() + '”，点一行给它打分</div>'
+    + '<table><tbody>' + list.map(r=>
+      `<tr data-code="${r.code}"><td>${r.name || "—"}</td><td style="color:var(--sub)">${r.code}</td>`
+      + `<td style="text-align:right"><b>${r.总分}</b></td></tr>`).join("") + '</tbody></table>';
+  pk.querySelectorAll("tr[data-code]").forEach(tr=>{
     tr.onclick = () => {
       const r = list.find(x=>String(x.code) === tr.dataset.code);
       if(r) scoreOne(r);
@@ -570,7 +608,10 @@ async function searchSelf(q){
     $("#s-name").textContent = "未找到";
     $("#s-code").textContent = q;
     const thin = !SEARCH || SEARCH.length < 2000;
-    $("#s-veto").innerHTML = '<span class="veto">没找到这只票（支持代码、全称、拼音首字母、全拼）。'
+    const noIdx = !SEARCH;
+    $("#s-veto").innerHTML = (noIdx ? '<span class="veto">自选股索引没加载出来（网络或缓存问题），'
+      + '目前只能查当前榜单里的票；刷新页面重试一次，或先用列表里已有的票。</span>' : '')
+      + '<span class="veto">没找到这只票（支持代码、全称、拼音首字母、全拼）。'
       + (thin ? '当前自选股索引只有 ' + (SEARCH ? SEARCH.length : 0) + ' 只，可能还没跑完收盘版，稍后再试。' : '')
       + (D.realtime ? '盘中版只扫前1000池，池外票以最近一次收盘口径查询。' : '')
       + '</span>';
@@ -584,7 +625,9 @@ async function searchSelf(q){
 
 function scoreOne(r){
   if(!r) return;
+  const dg = $("#s-dgrid"); if(dg) dg.style.display = "";
   showChart(true);
+  const pk = $("#s-pick"); if(pk){ pk.style.display = "none"; pk.innerHTML = ""; }
   if(SEARCH === null) SEARCH = null;
   $("#s-name").textContent = r.name || r.code;
   $("#s-code").textContent = r.code + " · " + (r.date || "");
@@ -609,9 +652,9 @@ function scoreOne(r){
     : '<span style="color:var(--sub)">买点信号：暂无触发</span>';
   const items = [["趋势", sb.趋势||0, 20], ["均线结构", sb.均线||0, 18],
                  ["买点形态", sb.买点||0, 22], ["量价", sb.量价||0, 12], ["基本面", sb.基本面||0, 28]];
-  $("#s-sub").innerHTML = '<tr><th>分项</th><th style="text-align:right">得分</th></tr>' +
-    items.map(([k,v,m])=>`<tr><td>${k}</td><td class="n"><b>${v}</b> / ${m}</td></tr>`).join("") +
-    `<tr><td><b>合计</b></td><td class="n"><b>${r.总分}</b> / 100</td></tr>`;
+  $("#s-sub").innerHTML = '<div class="k hd">分项</div><div class="v hd">得分</div>' +
+    items.map(([k,v,m])=>`<div class="k">${k}</div><div class="v"><b>${v}</b> / ${m}</div>`).join("") +
+    `<div class="k"><b>合计</b></div><div class="v"><b>${r.总分}</b> / 100</div>`;
   const sign = v => (v===null||v===undefined) ? "—" : ((v>=0?"+":"") + v.toFixed(1) + "%");
   const val = (v,u) => (v===null||v===undefined) ? "—" : (v + (u||""));
   $("#s-kv").innerHTML = [
@@ -624,8 +667,10 @@ function scoreOne(r){
     ["止损", `30日线 ${fmt(r.ma30)} 减仓 / 60日线 ${fmt(r.ma60)} 清仓`],
     ["年线", fmt(r.ma250) + "　" + (r.年线上行 ? '<span style="color:#17995a">上行</span>' : '<span style="color:var(--warn)">下行</span>')]
   ].map(([k,v])=>`<div class="k">${k}</div><div class="v">${v}</div>`).join("");
-  if(!barsFor(r.symbol)){ ensureBars().catch(()=>{}).then(()=>drawSel(r)); }
-  else drawSel(r);
+  window.__SELF_R = r;
+  const paint = () => requestAnimationFrame(()=>drawSel(r));
+  if(!barsFor(r.symbol)){ ensureBars().catch(()=>{}).then(paint); paint(); }
+  else paint();
   toTop();
 }
 
@@ -801,7 +846,10 @@ $("#sortSel").onchange = e => { state.sort = e.target.value; state.asc = false; 
 $("#more").onclick = () => { state.cap += 300; render(); };
 document.querySelectorAll("thead th[data-s]").forEach(th=>th.onclick=()=>{
   const s=th.dataset.s; if(state.sort===s) state.asc=!state.asc; else {state.sort=s; state.asc=false;} render(); });
-window.addEventListener("resize",()=>{ if(state.sel){ const r = state.rows.find(x=>x.symbol===state.sel); if(r) draw(r); } });
+window.addEventListener("resize",()=>{
+  if(state.sel){ const r = state.rows.find(x=>x.symbol===state.sel); if(r) draw(r); }
+  if(window.__SELF_R && $("#single").style.display !== "none") drawSel(window.__SELF_R);
+});
 
 $("#poolName").textContent = "前" + (D.pool_default||1000) + " 流动性池";
 /* ---------- 访问密码 ---------- */
