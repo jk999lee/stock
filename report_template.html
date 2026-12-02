@@ -87,10 +87,23 @@
   .tbl-title b{font-size:13px}
   .tbl-title span{font-size:11px;color:var(--sub)}
   #single{display:none}
-  .subtab{width:100%;border-collapse:collapse;margin-top:8px;font-variant-numeric:tabular-nums}
+  .subtab{width:auto;min-width:190px;max-width:300px;border-collapse:collapse;margin-top:8px;font-variant-numeric:tabular-nums}
   .subtab td,.subtab th{border-bottom:1px solid #f1f3f6;padding:5px 6px;font-size:12px}
   .subtab th{color:var(--sub);font-weight:500;text-align:left}
-  .subtab td.n{text-align:right}
+  .subtab td.n{text-align:left;padding-left:16px;width:120px}   /* 得分紧跟名称，不再甩到最右 */
+  .subtab th:last-child{width:120px;text-align:left;padding-left:16px}
+  /* 单票面板：左侧文字，右侧K线缩略图 */
+  .d-grid{display:flex;gap:16px;align-items:flex-start;margin-top:8px}
+  .d-main{flex:1 1 auto;min-width:0}
+  .d-chart{flex:0 0 auto;width:42%;max-width:400px;min-width:250px}
+  #sChart{display:block;width:100%;height:230px}
+  .d-chart .legend{padding:2px 0 0;font-size:10px;gap:7px}
+  .pick{margin-top:8px;border:1px solid var(--line);border-radius:8px;overflow:hidden}
+  .pick .hd{padding:6px 10px;background:#f7f9fc;color:var(--sub);font-size:11px;border-bottom:1px solid var(--line)}
+  .pick table{width:100%;border-collapse:collapse}
+  .pick tr{cursor:pointer}
+  .pick tr:hover{background:#f8faff}
+  .pick td{padding:7px 10px;border-bottom:1px solid #f1f3f6;font-size:12px;white-space:nowrap}
   #lock{position:fixed;inset:0;background:#f0f2f6;z-index:99;display:flex;align-items:center;justify-content:center}
   #lock.hide{display:none}
   .lockbox{background:#fff;border:1px solid var(--line);border-radius:14px;padding:26px 26px 22px;
@@ -134,6 +147,13 @@
     #chart{height:200px}
     .kv{grid-template-columns:74px 1fr;font-size:12px}
     .mkt{padding:6px 10px;font-size:11px}
+    .d-grid{flex-direction:column;gap:10px}
+    .d-chart{width:100%;max-width:none;min-width:0}
+    #sChart{height:168px}
+    .subtab{width:100%;max-width:none}
+    .subtab td.n{padding-left:12px}
+    #q{width:92px}
+    .self{gap:5px;padding:3px 6px}
   }
 </style>
 </head>
@@ -185,8 +205,22 @@
       <div class="d-body">
         <div id="s-veto"></div>
         <div id="s-sig" class="sigline"></div>
-        <table class="subtab" id="s-sub"></table>
-        <div id="s-kv" class="kv" style="margin-top:10px"></div>
+        <div class="d-grid">
+          <div class="d-main">
+            <table class="subtab" id="s-sub"></table>
+            <div id="s-kv" class="kv" style="margin-top:10px"></div>
+          </div>
+          <div class="d-chart">
+            <canvas id="sChart"></canvas>
+            <div class="legend">
+              <span><i style="background:#f0a020"></i>MA5</span>
+              <span><i style="background:#2e7fe8"></i>MA15</span>
+              <span><i style="background:#9b51e0"></i>MA30</span>
+              <span><i style="background:#59616e"></i>MA60</span>
+              <span><i style="background:#c0392b"></i>MA250</span>
+            </div>
+          </div>
+        </div>
       </div>
       <div class="note">单票打分与选股池同一套规则：趋势20 / 均线18 / 买点22 / 量价12 / 基本面28，另加一票否决。只列已触发的信号，未触发的不显示。数据为最近一个交易日收盘口径。</div>
     </div>
@@ -374,14 +408,14 @@ function rolling(arr,n){ const out=[]; let sum=0;
   for(let i=0;i<arr.length;i++){ sum+=arr[i]; if(i>=n) sum-=arr[i-n];
     out.push(i>=n-1? sum/n : null); } return out; }
 
-function draw(r){
-  const bars = barsFor(r.symbol);
-  const cv = $("#chart"), ctx = cv.getContext("2d"), dpr = window.devicePixelRatio||1;
+function drawChart(cv, bars, emptyTip){
+  if(!cv) return;
+  const ctx = cv.getContext("2d"), dpr = window.devicePixelRatio||1;
   const w = cv.clientWidth||380, h = cv.clientHeight||220;
   cv.width = w*dpr; cv.height = h*dpr; ctx.setTransform(dpr,0,0,dpr,0,0); ctx.clearRect(0,0,w,h);
   if(!bars || bars.length < 5){
     ctx.fillStyle="#8a919e"; ctx.font="11px -apple-system,sans-serif";
-    ctx.fillText("该票不在当前池子的K线缓存里（全市场模式不加载图形）", 8, 20);
+    ctx.fillText(emptyTip || "该票不在当前池子的K线缓存里（全市场模式不加载图形）", 8, 20);
     return;
   }
   const n = bars.length, padL=4, padR=46, gap=6, axisH=14;
@@ -414,6 +448,23 @@ function draw(r){
   ctx.fillText(lbl, w-padR-tw, h-3);
 }
 
+function draw(r){ drawChart($("#chart"), barsFor(r.symbol)); }
+
+/* 自选股面板里的缩略图：缓存里没有K线时，退化成四条关键均线的文字 */
+function drawSel(r){
+  const cv = $("#sChart"); if(!cv) return;
+  const bars = barsFor(r.symbol);
+  drawChart(cv, bars, "这只票的K线没随页携带（只缓存前1000池），下面是关键均线位置");
+  if(!bars || bars.length < 5){
+    const ctx = cv.getContext("2d"), dpr = window.devicePixelRatio||1;
+    ctx.setTransform(dpr,0,0,dpr,0,0);
+    ctx.fillStyle="#1f2329"; ctx.font="12px -apple-system,PingFang SC,sans-serif";
+    const rows = [["15日线", r.ma15], ["30日线", r.ma30], ["60日线", r.ma60], ["年线", r.ma250], ["现价", r.close]];
+    rows.forEach(([k,v],i)=>{ ctx.fillStyle="#6b7280"; ctx.fillText(k, 8, 46+i*20);
+      ctx.fillStyle="#1f2329"; ctx.fillText(fmt(v), 70, 46+i*20); });
+  }
+}
+
 /* ---------- 自选股单票打分 ---------- */
 let SEARCH = null;
 async function grabJSON(paths){
@@ -433,39 +484,111 @@ async function ensureSearch(){
   return SEARCH;
 }
 
-function matchIn(list, q){
-  if(!list || !list.length) return null;
-  const up = q.toUpperCase();
-  for(const r of list){
-    if(String(r.code) === q || r.name === q) return r;
+/* 一个查询词可能对应多只票（gsyh 这类同名首字母），全部返回，让用户自己挑 */
+function matchAll(list, q){
+  const raw = (q || "").trim();
+  if(!raw || !list || !list.length) return [];
+  const up = raw.toUpperCase(), low = raw.toLowerCase();
+  const exact = list.filter(r => String(r.code) === raw || (r.name || "") === raw);
+  if(exact.length) return exact;
+  const byAbbr = list.filter(r => (r.abbr || "") === up);
+  if(byAbbr.length) return byAbbr.sort((a,b)=>b.总分-a.总分);
+  const byPy = list.filter(r => (r.py || "").indexOf(low) === 0);
+  if(byPy.length) return byPy.sort((a,b)=>b.总分-a.总分).slice(0,30);
+  const byName = list.filter(r => (r.name || "").indexOf(raw) >= 0 || String(r.code).indexOf(raw) === 0);
+  return byName.slice(0,30);
+}
+
+async function candidatesFor(q){
+  const pools = [];
+  try{ const idx = await ensureSearch(); if(idx && idx.length) pools.push(idx); }catch(e){}
+  pools.push(state.rows || [], D.rows || []);
+  const seen = new Set(), out = [];
+  for(const p of pools){
+    for(const r of matchAll(p, q)){
+      if(!r || seen.has(r.code)) continue;
+      seen.add(r.code); out.push(r);
+      if(out.length >= 30) break;
+    }
+    if(out.length >= 30) break;
   }
-  let hitAbs = null, hit = null;
-  for(const r of list){
-    if((r.abbr || "") === up){ if(!hitAbs || r.总分 > hitAbs.总分) hitAbs = r; continue; }
-    if(!hit && ((r.name || "").indexOf(q) >= 0 || String(r.code).indexOf(q) === 0)) hit = r;
-  }
-  return hitAbs || hit;
+  return out;
+}
+
+function clearSingle(){
+  $("#s-score").textContent = ""; $("#s-sig").innerHTML = "";
+  $("#s-sub").innerHTML = ""; $("#s-kv").innerHTML = "";
+  const cv = $("#sChart");
+  if(cv){ const ctx = cv.getContext("2d"); ctx.setTransform(1,0,0,1,0,0); ctx.clearRect(0,0,cv.width,cv.height); }
+}
+
+function toTop(){
+  if(!window.matchMedia("(max-width:760px)").matches) return;
+  setTimeout(()=>{
+    const el = $("#single"); if(!el) return;
+    const hh = document.querySelector("header") ? document.querySelector("header").offsetHeight : 0;
+    const y = el.getBoundingClientRect().top + window.scrollY - hh - 10;
+    window.scrollTo({top: Math.max(0, y), behavior:"smooth"});
+  }, 80);
+}
+
+function showChart(on){
+  const el = document.querySelector(".d-chart"); if(el) el.style.display = on ? "" : "none";
+}
+
+function renderPick(q, list){
+  $("#s-name").textContent = "找到 " + list.length + " 只";
+  $("#s-code").textContent = "首字母 “" + q.toUpperCase() + "”";
+  $("#s-veto").innerHTML = '<span style="color:var(--sub)">这一串首字母对应多只票，点一行给哪只打分。</span>';
+  $("#s-sig").innerHTML = ""; $("#s-kv").innerHTML = "";
+  const cv = $("#sChart");
+  if(cv){ const ctx = cv.getContext("2d"); ctx.setTransform(1,0,0,1,0,0); ctx.clearRect(0,0,cv.width,cv.height); }
+  $("#s-sub").innerHTML = '<tr><th>名称</th><th>代码</th><th style="text-align:left;padding-left:16px">总分</th></tr>' +
+    list.map(r=>`<tr data-code="${r.code}"><td>${r.name || "—"}</td><td style="color:var(--sub)">${r.code}</td>`
+      + `<td class="n"><b>${r.总分}</b></td></tr>`).join("");
+  showChart(false);
+  $("#s-sub").querySelectorAll("tr[data-code]").forEach(tr=>{
+    tr.onclick = () => {
+      const r = list.find(x=>String(x.code) === tr.dataset.code);
+      if(r) scoreOne(r);
+    };
+  });
+  toTop();
 }
 
 async function searchSelf(q){
+  q = (q || "").trim();
+  if(!q) return;
   $("#single").style.display = "block";
+  $("#s-name").textContent = "查询中…";
+  $("#s-code").textContent = q;
+  clearSingle();
   $("#s-veto").innerHTML = '<span style="color:var(--sub)">打分中…</span>';
-  let r = null;
-  try{ r = matchIn(await ensureSearch(), q); }catch(e){}
-  if(!r) r = matchIn(state.rows, q);
-  if(!r) r = matchIn(D.rows, q);
-  if(!r){
+  let list = [];
+  try{ list = await candidatesFor(q); }catch(e){}
+  if(!list.length){
     $("#s-name").textContent = "未找到";
     $("#s-code").textContent = q;
-    $("#s-score").textContent = "";
     const thin = !SEARCH || SEARCH.length < 2000;
-    $("#s-veto").innerHTML = '<span class="veto">没找到这只票（支持代码、全称、拼音首字母）。'
+    $("#s-veto").innerHTML = '<span class="veto">没找到这只票（支持代码、全称、拼音首字母、全拼）。'
       + (thin ? '当前自选股索引只有 ' + (SEARCH ? SEARCH.length : 0) + ' 只，可能还没跑完收盘版，稍后再试。' : '')
       + (D.realtime ? '盘中版只扫前1000池，池外票以最近一次收盘口径查询。' : '')
       + '</span>';
-    $("#s-sig").innerHTML = ""; $("#s-sub").innerHTML = ""; $("#s-kv").innerHTML = "";
+    clearSingle(); showChart(false);
+    toTop();
     return;
   }
+  if(list.length > 1){ renderPick(q, list); return; }
+  scoreOne(list[0]);
+}
+
+function scoreOne(r){
+  if(!r) return;
+  showChart(true);
+  if(SEARCH === null) SEARCH = null;
+  $("#s-name").textContent = r.name || r.code;
+  $("#s-code").textContent = r.code + " · " + (r.date || "");
+  clearSingle();
   const sb = r.分项 || {};
   const cls = r.pct>=0?"up":"down";
   const inPool = (D.rows || []).some(x => x.symbol === r.symbol);
@@ -501,6 +624,9 @@ async function searchSelf(q){
     ["止损", `30日线 ${fmt(r.ma30)} 减仓 / 60日线 ${fmt(r.ma60)} 清仓`],
     ["年线", fmt(r.ma250) + "　" + (r.年线上行 ? '<span style="color:#17995a">上行</span>' : '<span style="color:var(--warn)">下行</span>')]
   ].map(([k,v])=>`<div class="k">${k}</div><div class="v">${v}</div>`).join("");
+  if(!barsFor(r.symbol)){ ensureBars().catch(()=>{}).then(()=>drawSel(r)); }
+  else drawSel(r);
+  toTop();
 }
 
 /* ---------- 池子 / 历史 切换 ---------- */

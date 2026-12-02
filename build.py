@@ -62,8 +62,8 @@ PY_RANGES = [
 ]
 
 
-def abbr(name):
-    """中文名转拼音首字母，非汉字原样保留"""
+def _abbr_gb(name):
+    """兜底：GB2312 首字节区间近似表（pypinyin 不可用时使用）"""
     out = []
     for ch in str(name):
         if ch.isascii():
@@ -81,6 +81,29 @@ def abbr(name):
                 out.append(letter)
                 break
     return "".join(out)
+
+
+def pinyin_keys(name):
+    """返回 (拼音首字母, 全拼)。用 pypinyin 词组模式识别多音字：
+    银行→YH（不是 YX）、重庆→CQ、长江→CJ、长安→CA，老版按 GB 区间逐字取，银行全被取成 X。"""
+    n = str(name or "")
+    ascii_part = "".join(ch.upper() for ch in n if ch.isascii())
+    han_part = "".join(ch for ch in n if "\u4e00" <= ch <= "\u9fff")
+    try:
+        from pypinyin import lazy_pinyin, Style
+        ini = "".join(t.upper() for t in lazy_pinyin(han_part, style=Style.FIRST_LETTER, errors="ignore"))
+        full = "".join(lazy_pinyin(han_part, errors="ignore")).lower()
+    except Exception:
+        ini, full = _abbr_gb(han_part), ""
+    if ascii_part:                      # ST、TCL 这类字母放在最前
+        ini = ascii_part + ini
+        full = ascii_part.lower() + full
+    return ini, full
+
+
+def abbr(name):
+    """中文名转拼音首字母，兼容旧接口"""
+    return pinyin_keys(name)[0]
 
 
 
@@ -264,7 +287,7 @@ def main():
             row = score_row(sym, t, df, fmap.get(sym[2:], {}))
             if not row:
                 return None
-            row["abbr"] = abbr(row.get("name") or "")
+            row["abbr"], row["py"] = pinyin_keys(row.get("name") or "")
             a = amt.get(row["code"])
             row["成交额"] = round(float(a) / 1e8, 2) if a not in (None, "") else None
             row["成交额排名"] = rank.get(row["code"])
@@ -366,7 +389,9 @@ def main():
             if r.get("code") and r["code"] not in seen:
                 r2 = dict(r)
                 r2["stale"] = True
-                r2.setdefault("abbr", abbr(r2.get("name") or ""))
+                if not r2.get("abbr") or not r2.get("py"):
+                    a2, p2 = pinyin_keys(r2.get("name") or "")
+                    r2.setdefault("abbr", a2); r2.setdefault("py", p2)
                 search_rows.append(r2)
                 seen.add(r2["code"])
         search_rows.sort(key=lambda r: -r["总分"])
