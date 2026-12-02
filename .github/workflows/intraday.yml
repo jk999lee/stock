@@ -1,7 +1,9 @@
 name: 当天数据
 
 # 北京时间 10:45 与 14:15（UTC 02:45 / 06:15），周一到周五，只扫前1000池
-# 15:40 之后才启动的盘中任务会整单跳过（不产出 dist，也不部署），避免覆盖收盘结果
+# 两道保护：
+#   1) 等待闸门：提前启动就先睡到最近的时点（10:45 或 14:15），差太多（>30 分钟）说明是排队延迟，直接跑
+#   2) 时点闸门：过 15:40 直接整单跳过（不产出 dist，也不部署），避免覆盖收盘结果
 on:
   schedule:
     - cron: "45 2 * * 1-5"
@@ -20,7 +22,7 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       REALTIME: "1"
     outputs:
@@ -30,7 +32,6 @@ jobs:
       - name: 时点闸门
         id: gate
         run: |
-          # 用 UTC 加 8 小时换算北京时间，不依赖 runner 的时区数据
           H=$(date -u +%H); M=$(date -u +%M)
           MIN=$((10#$H * 60 + 10#$M + 480))
           if [ $MIN -ge 1440 ]; then MIN=$((MIN - 1440)); fi
@@ -54,6 +55,27 @@ jobs:
       - name: 安装依赖
         if: steps.gate.outputs.skip == 'false'
         run: pip install -r requirements.txt
+
+      - name: 等到盘中时点（10:45 / 14:15）
+        if: steps.gate.outputs.skip == 'false' && github.event_name != 'workflow_dispatch'
+        run: |
+          python3 - <<'PY'
+          import datetime, time
+          tz = datetime.timezone(datetime.timedelta(hours=8))
+          now = datetime.datetime.now(tz)
+          slots = [now.replace(hour=10, minute=45, second=0, microsecond=0),
+                   now.replace(hour=14, minute=15, second=0, microsecond=0)]
+          nxt = next((s for s in slots if s > now), None)
+          if nxt is None:
+              print(f"现在是 {now:%H:%M}，已过 14:15，直接构建", flush=True)
+          else:
+              wait = (nxt - now).total_seconds()
+              if wait <= 1800:                       # 半小时内才等，超过说明是排队延迟
+                  print(f"现在是 {now:%H:%M}，提前启动，等到 {nxt:%H:%M} 再跑（{wait/60:.1f} 分钟）", flush=True)
+                  time.sleep(wait)
+              else:
+                  print(f"现在是 {now:%H:%M}，距 {nxt:%H:%M} 还有 {wait/60:.0f} 分钟，直接构建", flush=True)
+          PY
 
       - name: 生成当天数据
         if: steps.gate.outputs.skip == 'false'

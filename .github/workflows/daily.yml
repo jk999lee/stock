@@ -1,6 +1,8 @@
 name: 每日数据
 
 # 北京时间 15:40（UTC 07:40），周一到周五，收盘后自动跑
+# GitHub 的定时任务不会“早跑”，只会晚 5~30 分钟排队；这里加一道等待闸门：
+# 万一提前启动，就先等到 15:40 再构建，保证页面时间戳稳定是收盘后口径。
 on:
   schedule:
     - cron: "40 7 * * 1-5"
@@ -18,6 +20,7 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
@@ -27,6 +30,21 @@ jobs:
 
       - name: 安装依赖
         run: pip install -r requirements.txt
+
+      - name: 等待收盘时点（15:40）
+        run: |
+          python3 - <<'PY'
+          import datetime, sys, time
+          tz = datetime.timezone(datetime.timedelta(hours=8))
+          now = datetime.datetime.now(tz)
+          tgt = now.replace(hour=15, minute=41, second=0, microsecond=0)
+          wait = (tgt - now).total_seconds()
+          if wait > 0 and wait <= 3600:
+              print(f"现在是 {now:%H:%M}，提前启动，等到 15:41 再跑（{wait/60:.1f} 分钟）", flush=True)
+              time.sleep(wait)
+          else:
+              print(f"现在是 {now:%H:%M}，直接构建", flush=True)
+          PY
 
       - name: 生成看板
         run: python build.py
