@@ -35,7 +35,7 @@ BARS_HIST = 260                                            # 历史懒加载K线
 LIMIT = int(os.environ.get("TEST_LIMIT", 0))               # 本地自测限样本，0=不限
 MIN_ROWS = int(os.environ.get("MIN_ROWS", 300))            # 盘中池子/成功只数下限，低于此不发布（避免发出只有两三只的残缺榜单）
 REALTIME = os.environ.get("REALTIME", "0") == "1"          # 盘中模式：只扫默认池、用当日未完成K线
-VERSION = "2026-12-03"      # 构建版本号，日志第一行会打出来，便于确认仓库里跑的是不是最新代码
+VERSION = "2026-12-03b"      # 构建版本号，日志第一行会打出来，便于确认仓库里跑的是不是最新代码
 DIST = ROOT / "dist"
 DISC_LAG = 45
 BJ = timezone(timedelta(hours=8))          # 所有时点一律按北京时间
@@ -245,12 +245,22 @@ def main():
     bj = bj_now()
     print(f"[build] {VERSION} REALTIME={int(REALTIME)} POOL={POOL_DEFAULT} HIST_DAYS={HIST_DAYS} "
           f"北京时间 {bj:%Y-%m-%d %H:%M}", flush=True)
-    # 盘中的有效窗口到 15:40（收盘任务启动）为止：14:15—15:40 之间手点仍按盘中口径出数，
-    # 15:40 之后再启动就跳过，避免把已经跑好的收盘结果覆盖成“盘中快照”
-    if REALTIME and bj.hour * 60 + bj.minute >= 15 * 60 + 40:
+    mins = bj.hour * 60 + bj.minute
+    # 盘中口径的有效窗口是 09:30—15:40：
+    #  - 09:30 之前（cron 跑早/被误触发）当日还没有成交，跳过早盘前就不会把上一交易日的K线当成“今日盘中”
+    #  - 15:40 之后（收盘任务已启动）跳过，避免覆盖收盘结果
+    if REALTIME and mins < 9 * 60 + 30:
+        print(f"::notice::[{VERSION}] 现在北京时间 {bj:%H:%M}，还没开盘，盘中构建按规则跳过（页面保持上一版）", flush=True)
+        return 0
+    if REALTIME and mins >= 15 * 60 + 40:
         # 这是“按规则跳过”，不是出错：退出码给 0，Actions 里显示绿勾 + notice，
         # 免得每天下午手点一次盘中任务都变红叉
         print(f"::notice::[{VERSION}] 现在北京时间 {bj:%H:%M}，已过 15:40，盘中构建按规则跳过，不发布、不覆盖收盘结果", flush=True)
+        return 0
+    # 收盘口径只认收盘后的完整日K：09:30—15:40 之间启动（多为 cron 跑偏或手点）直接跳过，
+    # 否则会把“昨天收盘 + 今天未完成”的数据当成今天发布，页面日期和分数都会错
+    if (not REALTIME) and 9 * 60 + 30 <= mins < 15 * 60 + 40:
+        print(f"::notice::[{VERSION}] 现在北京时间 {bj:%H:%M}，还没收盘，收盘构建按规则跳过（等 15:40 后再跑）", flush=True)
         return 0
     # 盘中只取默认池（快），收盘版扫全市场
     tg = SV.get_targets(POOL_DEFAULT if REALTIME else 10000)
