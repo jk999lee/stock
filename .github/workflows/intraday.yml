@@ -1,13 +1,15 @@
 name: 当天数据
 
-# 北京时间 10:45 与 14:15（UTC 02:45 / 06:15），周一到周五，只扫前1000池
-# 两道保护：
-#   1) 等待闸门：提前启动就先睡到最近的时点（10:45 或 14:15），差太多（>30 分钟）说明是排队延迟，直接跑
-#   2) 时点闸门：过 15:40 直接整单跳过（不产出 dist，也不部署），避免覆盖收盘结果
+# 目标时点：北京 10:45、14:15（UTC 02:45 / 06:15）
+# 兜底时点：北京 11:20、14:50（前两个被 GitHub 漏跑时补一次，数据晚一点但仍是盘中）
+# 时点闸门：只有落在目标时点 ±45 分钟内的运行才构建，其余（09:07、15:09 这类被 cron 跑偏/误触发的）直接跳过，
+#           避免拿早盘前或收盘后的数据当“盘中快照”发布
 on:
   schedule:
-    - cron: "45 2 * * 1-5"
-    - cron: "15 6 * * 1-5"
+    - cron: "45 2 * * 1-5"      # 北京 10:45
+    - cron: "15 6 * * 1-5"      # 北京 14:15
+    - cron: "20 3 * * 1-5"      # 北京 11:20（兜底）
+    - cron: "50 6 * * 1-5"      # 北京 14:50（兜底）
   workflow_dispatch:
 
 permissions:
@@ -28,21 +30,41 @@ jobs:
     outputs:
       ready: ${{ steps.check.outputs.ready }}
     steps:
-      # 1) 时点闸门：过 15:40 直接整单跳过（后面的步骤都不跑，也不上传空产物）
       - name: 时点闸门
         id: gate
         run: |
-          H=$(date -u +%H); M=$(date -u +%M)
-          MIN=$((10#$H * 60 + 10#$M + 480))
-          if [ $MIN -ge 1440 ]; then MIN=$((MIN - 1440)); fi
-          BJ=$(printf "%02d:%02d" $((MIN / 60)) $((MIN % 60)))
-          echo "北京时间 $BJ"
-          if [ $MIN -ge 940 ]; then
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-            echo "::notice::北京时间 $BJ，已过 15:40，盘中任务跳过（不覆盖收盘结果）"
-          else
-            echo "skip=false" >> "$GITHUB_OUTPUT"
-          fi
+          python3 - <<'PY'
+          import datetime, os, time
+          tz = datetime.timezone(datetime.timedelta(hours=8))
+          now = datetime.datetime.now(tz)
+          mins = now.hour * 60 + now.minute
+          slots = [10 * 60 + 45, 14 * 60 + 15]      # 10:45 / 14:15
+          def out(k, v):
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+                  f.write(f"{k}={v}\n")
+          if mins >= 15 * 60 + 40:                  # 收盘后：盘中任务不跑，避免覆盖收盘结果
+              print(f"::notice::现在是 {now:%H:%M}，已过 15:40，盘中任务跳过", flush=True)
+              out("skip", "true")
+          elif mins < 9 * 60 + 30:                  # 未开盘：当日没有成交，跑出来是昨天的数据
+              print(f"::notice::现在是 {now:%H:%M}，还没开盘，盘中任务跳过", flush=True)
+              out("skip", "true")
+          elif os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
+              print(f"现在是 {now:%H:%M}，手动触发，直接构建（不受 ±45 分钟窗口限制）", flush=True)
+              out("skip", "false")
+          else:
+              nearest = min(slots, key=lambda s: abs(s - mins))
+              delta = nearest - mins
+              if abs(delta) > 45:                   # 离目标时点太远：cron 跑偏或误触发
+                  print(f"::notice::现在是 {now:%H:%M}，不在 10:45/14:15 附近（差 {abs(delta)} 分钟），跳过", flush=True)
+                  out("skip", "true")
+              elif 0 < delta <= 10:                 # 早到 10 分钟内：等到点再抓
+                  print(f"现在是 {now:%H:%M}，等到 {nearest//60:02d}:{nearest%60:02d} 再构建（{delta} 分钟）", flush=True)
+                  time.sleep(delta * 60)
+                  out("skip", "false")
+              else:
+                  print(f"现在是 {now:%H:%M}，直接构建", flush=True)
+                  out("skip", "false")
+          PY
 
       - uses: actions/checkout@v4
         if: steps.gate.outputs.skip == 'false'
@@ -56,32 +78,11 @@ jobs:
         if: steps.gate.outputs.skip == 'false'
         run: pip install -r requirements.txt
 
-      - name: 等到盘中时点（10:45 / 14:15）
-        if: steps.gate.outputs.skip == 'false' && github.event_name != 'workflow_dispatch'
-        run: |
-          python3 - <<'PY'
-          import datetime, time
-          tz = datetime.timezone(datetime.timedelta(hours=8))
-          now = datetime.datetime.now(tz)
-          slots = [now.replace(hour=10, minute=45, second=0, microsecond=0),
-                   now.replace(hour=14, minute=15, second=0, microsecond=0)]
-          nxt = next((s for s in slots if s > now), None)
-          if nxt is None:
-              print(f"现在是 {now:%H:%M}，已过 14:15，直接构建", flush=True)
-          else:
-              wait = (nxt - now).total_seconds()
-              if wait <= 1800:                       # 半小时内才等，超过说明是排队延迟
-                  print(f"现在是 {now:%H:%M}，提前启动，等到 {nxt:%H:%M} 再跑（{wait/60:.1f} 分钟）", flush=True)
-                  time.sleep(wait)
-              else:
-                  print(f"现在是 {now:%H:%M}，距 {nxt:%H:%M} 还有 {wait/60:.0f} 分钟，直接构建", flush=True)
-          PY
-
       - name: 生成当天数据
         if: steps.gate.outputs.skip == 'false'
         run: python build.py
 
-      # 2) 产物闸门：build.py 自己也可能因时点/样本不足提前退出，没产出就不上传
+      # 产物闸门：build.py 自己也可能因时点/样本不足提前退出，没产出就不上传
       - name: 检查产物
         id: check
         if: steps.gate.outputs.skip == 'false'
@@ -91,7 +92,7 @@ jobs:
             echo "dist/index.html 已生成"
           else
             echo "ready=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::本次没有生成 dist/index.html（多为已过时点或样本不足），跳过部署"
+            echo "::notice::本次没有生成 dist/index.html（多为时点跳过或样本不足），跳过部署"
           fi
 
       - name: 跳过提示

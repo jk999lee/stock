@@ -1,11 +1,11 @@
 name: 每日数据
 
-# 北京时间 15:40（UTC 07:40），周一到周五，收盘后自动跑
-# GitHub 的定时任务不会“早跑”，只会晚 5~30 分钟排队；这里加一道等待闸门：
-# 万一提前启动，就先等到 15:40 再构建，保证页面时间戳稳定是收盘后口径。
+# 北京时间 15:40 收盘后自动跑；16:20 再加一次兜底（GitHub 定时偶尔会漏跑或延迟很久）
+# 时点闸门：15:00—15:40 提前启动就等到 15:41；09:30—15:00（盘中）直接跳过，不拿未收盘数据当收盘结果
 on:
   schedule:
-    - cron: "40 7 * * 1-5"
+    - cron: "40 7 * * 1-5"      # 北京 15:40
+    - cron: "20 8 * * 1-5"      # 北京 16:20（兜底）
   workflow_dispatch:
 
 permissions:
@@ -20,45 +20,75 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
+    outputs:
+      ready: ${{ steps.check.outputs.ready }}
     steps:
+      - name: 时点闸门
+        id: gate
+        run: |
+          python3 - <<'PY'
+          import datetime, os, time
+          tz = datetime.timezone(datetime.timedelta(hours=8))
+          now = datetime.datetime.now(tz)
+          mins = now.hour * 60 + now.minute
+          def out(k, v):
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+                  f.write(f"{k}={v}\n")
+          if 900 <= mins < 941:                 # 15:00—15:40：提前启动，等到 15:41 再算
+              wait = (941 - mins) * 60
+              print(f"现在是 {now:%H:%M}，提前启动，等到 15:41 再构建（{wait/60:.0f} 分钟）", flush=True)
+              time.sleep(wait)
+              out("skip", "false")
+          elif 570 <= mins < 900:               # 09:30—15:00：盘中，收盘版不跑
+              print(f"::notice::现在是 {now:%H:%M}，还没收盘，收盘构建跳过（不发布中途数据）", flush=True)
+              out("skip", "true")
+          else:                                 # 15:41 以后 / 早盘前 手动跑
+              print(f"现在是 {now:%H:%M}，直接构建", flush=True)
+              out("skip", "false")
+          PY
+
       - uses: actions/checkout@v4
+        if: steps.gate.outputs.skip == 'false'
 
       - uses: actions/setup-python@v5
+        if: steps.gate.outputs.skip == 'false'
         with:
           python-version: "3.11"
 
       - name: 安装依赖
+        if: steps.gate.outputs.skip == 'false'
         run: pip install -r requirements.txt
 
-      - name: 等待收盘时点（15:40）
-        run: |
-          python3 - <<'PY'
-          import datetime, sys, time
-          tz = datetime.timezone(datetime.timedelta(hours=8))
-          now = datetime.datetime.now(tz)
-          tgt = now.replace(hour=15, minute=41, second=0, microsecond=0)
-          wait = (tgt - now).total_seconds()
-          if wait > 0 and wait <= 3600:
-              print(f"现在是 {now:%H:%M}，提前启动，等到 15:41 再跑（{wait/60:.1f} 分钟）", flush=True)
-              time.sleep(wait)
-          else:
-              print(f"现在是 {now:%H:%M}，直接构建", flush=True)
-          PY
-
       - name: 生成看板
+        if: steps.gate.outputs.skip == 'false'
         run: python build.py
 
+      - name: 检查产物
+        id: check
+        if: steps.gate.outputs.skip == 'false'
+        run: |
+          if [ -f dist/index.html ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+            echo "dist/index.html 已生成"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::本次没有生成 dist/index.html（多为时点跳过或样本不足），跳过部署"
+          fi
+
       - uses: actions/configure-pages@v5
+        if: steps.gate.outputs.skip == 'false' && steps.check.outputs.ready == 'true'
         with:
           enablement: true
 
       - uses: actions/upload-pages-artifact@v3
+        if: steps.gate.outputs.skip == 'false' && steps.check.outputs.ready == 'true'
         with:
           path: dist
 
   deploy:
     needs: build
+    if: needs.build.outputs.ready == 'true'
     runs-on: ubuntu-latest
     environment:
       name: github-pages
