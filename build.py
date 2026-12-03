@@ -33,8 +33,9 @@ BARS_EMBED = 250                                           # 当天内嵌K线根
 EMBED_ROWS = int(os.environ.get("EMBED_ROWS", 300))          # 只给总分前N名内嵌K线，其余懒加载
 BARS_HIST = 260                                            # 历史懒加载K线根数
 LIMIT = int(os.environ.get("TEST_LIMIT", 0))               # 本地自测限样本，0=不限
+MIN_ROWS = int(os.environ.get("MIN_ROWS", 300))            # 盘中池子/成功只数下限，低于此不发布（避免发出只有两三只的残缺榜单）
 REALTIME = os.environ.get("REALTIME", "0") == "1"          # 盘中模式：只扫默认池、用当日未完成K线
-VERSION = "2026-12-02"      # 构建版本号，日志第一行会打出来，便于确认仓库里跑的是不是最新代码
+VERSION = "2026-12-03"      # 构建版本号，日志第一行会打出来，便于确认仓库里跑的是不是最新代码
 DIST = ROOT / "dist"
 DISC_LAG = 45
 BJ = timezone(timedelta(hours=8))          # 所有时点一律按北京时间
@@ -256,6 +257,18 @@ def main():
     if LIMIT:
         tg = tg[:LIMIT]
     print(f"全市场目标 {len(tg)} 只", flush=True)
+    # 目标池残缺（接口限流只回了十几只）时先重取一次，还不行就整单跳过，绝不发布残缺榜单
+    min_need = min(MIN_ROWS, LIMIT or POOL_DEFAULT)   # 本地 TEST_LIMIT 小样本时不误判
+    if REALTIME and len(tg) < min_need:
+        print(f"::warning::[{VERSION}] 目标池只有 {len(tg)} 只（应约 {POOL_DEFAULT}），重取一次", flush=True)
+        time.sleep(2)
+        tg = SV.get_targets(POOL_DEFAULT)
+        if LIMIT:
+            tg = tg[:LIMIT]
+        print(f"重取后目标 {len(tg)} 只", flush=True)
+        if len(tg) < min_need:
+            print(f"::notice::[{VERSION}] 目标池仍只有 {len(tg)} 只，接口异常，本次跳过发布（页面保持上一版）", flush=True)
+            return 0
     pool_syms = {t["symbol"] for t in tg[:POOL_DEFAULT]}
     codes = [t["symbol"][2:] for t in tg]
     # 成交额（亿元）与流动性排名，便于页面解释"为什么没进池"
@@ -274,15 +287,21 @@ def main():
     if cov < 90:
         print(f"::warning::基本面只命中 {cov}%，其余按兜底 8 分计，当日分数整体偏低，排名仅供参考", flush=True)
 
-    dfpool, all_rows, failed = {}, [], [0]
+    dfpool, all_rows = {}, []
+    patch_set = set()       # 盘中成功补上“当日未完成K线”的票
 
     def work(t):
         sym = t["symbol"]
         try:
             df = S.get_kline(sym, n=500)
-            df = patch_today(df, sym, TODAY)
+            if df is None or df.empty:
+                return None
+            ok = True
+            if REALTIME:
+                df2 = patch_today(df, sym, TODAY)
+                ok = df2 is not None and str(df2["day"].iloc[-1])[:10] == TODAY
+                df = df2
             if df is None or len(df) < 300:
-                failed[0] += 1
                 return None
             row = score_row(sym, t, df, fmap.get(sym[2:], {}))
             if not row:
@@ -291,9 +310,8 @@ def main():
             a = amt.get(row["code"])
             row["成交额"] = round(float(a) / 1e8, 2) if a not in (None, "") else None
             row["成交额排名"] = rank.get(row["code"])
-            return row, (df if sym in pool_syms else None)
+            return row, (df if sym in pool_syms else None), ok
         except Exception:
-            failed[0] += 1
             return None
 
     done = 0
@@ -301,18 +319,49 @@ def main():
         for item in ex.map(work, tg):
             done += 1
             if item:
-                row, df = item
+                row, df, ok = item
                 all_rows.append(row)
                 if df is not None:
                     dfpool[row["symbol"]] = df
+                if ok:
+                    patch_set.add(row["symbol"])
             if done % 500 == 0:
                 print(f"  已处理 {done}/{len(tg)}，成功 {len(all_rows)}，{round(time.time() - t_start)}s",
                       flush=True)
 
-    print(f"行情完成 {len(all_rows)} 只（失败 {failed[0]}），{round(time.time() - t_start)}s", flush=True)
-    if len(all_rows) < min(100, int(len(tg) * 0.6)):
-        print("样本过少，放弃发布")
-        return 1
+    failed_n = len(tg) - len(all_rows)
+    print(f"行情完成 {len(all_rows)} 只（失败 {failed_n}），{round(time.time() - t_start)}s", flush=True)
+
+    # 少量失败（接口限流常有）补抓一次，用低并发 + 轻微错峰，避免越抓越被限
+    got = {r["symbol"] for r in all_rows}
+    miss = [t for t in tg if t["symbol"] not in got]
+    if miss and len(miss) <= len(tg) * 0.2:
+        print(f"  补抓 {len(miss)} 只…", flush=True)
+        with ThreadPoolExecutor(max_workers=min(6, WORKERS)) as ex:
+            for i, item in enumerate(ex.map(work, miss)):
+                if item:
+                    row, df, ok = item
+                    all_rows.append(row)
+                    if df is not None:
+                        dfpool[row["symbol"]] = df
+                    if ok:
+                        patch_set.add(row["symbol"])
+                if i % 100 == 0:
+                    time.sleep(0.2)
+        print(f"  补抓后 {len(all_rows)} 只，{round(time.time() - t_start)}s", flush=True)
+
+    if REALTIME:
+        need = max(1, len(all_rows))
+        n_ok = len(patch_set)
+        pct = n_ok / need * 100
+        print(f"  盘中补当日K线 {n_ok}/{need}（{pct:.0f}%）", flush=True)
+        if pct < 60:
+            print(f"::warning::[{VERSION}] 只有 {pct:.0f}% 的票补到当日未完成K线，其余按上一交易日收盘算，"
+                  f"当日涨跌/量能信号会偏弱", flush=True)
+
+    if len(all_rows) < min(min_need, int(len(tg) * 0.6)):
+        print(f"::notice::[{VERSION}] 成功只数 {len(all_rows)}/{len(tg)} 过少，本次跳过发布（页面保持上一版）", flush=True)
+        return 0
 
     all_rows.sort(key=lambda r: -r["总分"])
     # 当日日期按全池最新交易日取，避免榜首停牌/数据滞后时把整页日期标错
@@ -350,10 +399,11 @@ def main():
         return ymd, rows_d
 
     hist_dates, hist_rows = [], {}
+    keep = min(50, max(3, len(pool_rows) // 20))   # 小池/小样本时不要把历史全丢掉，否则下拉只剩一天
     if dates:
         with ThreadPoolExecutor(max_workers=6) as ex:
             for ymd, rd in ex.map(one_day, dates):
-                if len(rd) > 50:
+                if len(rd) >= keep:
                     hist_dates.append(ymd)
                     hist_rows[ymd] = rd
     hist_rows[today_str] = pool_rows
@@ -400,11 +450,12 @@ def main():
         search_rows = [dict(r) for r in all_rows]
     (DIST / "data" / f"search_{today_str}.json").write_text(
         json.dumps(search_rows, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-    if prev_ok:
-        (DIST / "data" / "search_latest.json").write_text(
-            json.dumps(search_rows, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-    else:
-        print("  上一版全市场索引未取到，保留旧索引不覆盖（自选股仍按上次收盘口径可查）", flush=True)
+    index_scope = "market" if not REALTIME else ("market" if prev_ok else "pool")
+    (DIST / "data" / "search_latest.json").write_text(
+        json.dumps(search_rows, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    if REALTIME and not prev_ok:
+        print("  上一版全市场索引没取到：本次索引只含池内 " + str(len(pool_rows)) +
+              " 只，收盘构建后自动恢复全市场", flush=True)
     if not REALTIME:
         (DIST / "data" / "all_latest.json").write_text(
             json.dumps(all_rows, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
@@ -415,7 +466,9 @@ def main():
                "realtime": REALTIME, "rt_time": bj_now().strftime("%H:%M"),
                "built": bj_now().strftime("%Y-%m-%d %H:%M"),
                "fina": {"ok": fstats.get("ok", 0), "total": len(codes), "pct": cov,
-                        "filled": fstats.get("filled", 0), "host": fstats.get("host") or ""}}
+                        "filled": fstats.get("filled", 0), "host": fstats.get("host") or ""},
+               "index_scope": index_scope, "index_n": len(search_rows),
+               "patched": len(patch_set) if REALTIME else None}
     js = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     tpl = (ROOT / "report_template.html").read_text(encoding="utf-8")
     (DIST / "index.html").write_text(tpl.replace("/*__PAYLOAD__*/ null", js), encoding="utf-8")

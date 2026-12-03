@@ -125,7 +125,7 @@
     body{font-size:12px}
     .wrap{padding:8px;gap:10px}
     .toolbar{padding:7px 9px;gap:8px}
-    #dateSel{max-width:128px;font-size:11px}
+    #dateSel{max-width:none;flex:1 1 100%;font-size:12px}
     .self input{width:88px}
     .self button{padding:5px 8px}
     .pool{padding:2px 6px;gap:5px}
@@ -608,11 +608,13 @@ async function searchSelf(q){
     $("#s-name").textContent = "未找到";
     $("#s-code").textContent = q;
     const thin = !SEARCH || SEARCH.length < 2000;
+    const poolOnly = (D.index_scope === "pool");
     const noIdx = !SEARCH;
     $("#s-veto").innerHTML = (noIdx ? '<span class="veto">自选股索引没加载出来（网络或缓存问题），'
       + '目前只能查当前榜单里的票；刷新页面重试一次，或先用列表里已有的票。</span>' : '')
       + '<span class="veto">没找到这只票（支持代码、全称、拼音首字母、全拼）。'
-      + (thin ? '当前自选股索引只有 ' + (SEARCH ? SEARCH.length : 0) + ' 只，可能还没跑完收盘版，稍后再试。' : '')
+      + (thin ? '当前自选股索引只有 ' + (SEARCH ? SEARCH.length : 0) + ' 只'
+               + (poolOnly ? '（盘中版没取到上一版全市场索引，暂时只有池内票）' : '') + '，收盘版跑完就会恢复全市场。' : '')
       + (D.realtime ? '盘中版只扫前1000池，池外票以最近一次收盘口径查询。' : '')
       + '</span>';
     clearSingle(); showChart(false);
@@ -730,11 +732,16 @@ async function loadDay(dt){
   $("#hdr-date").textContent = "加载中…";
   try{
     await ensureBars();
-    state.rows = await (await fetch("data/hist/" + dt + ".json")).json();
+    const res = await fetch("data/hist/" + dt + ".json", {cache:"no-store"});
+    if(!res.ok) throw new Error(res.status);
+    const arr = await res.json();
+    if(!Array.isArray(arr) || !arr.length) throw new Error("empty");
+    state.rows = arr;
     state.asof = dt;
     finishLoad();
   }catch(e){
-    $("#hdr-date").textContent = "历史数据加载失败（本地双击打开时不支持，网页版可用）";
+    $("#hdr-date").textContent = "这一天的快照没生成（构建时该日样本不足），换其他日期看看";
+    const sel = $("#dateSel"); if(sel) sel.value = String(state.asof || D.date);
   }
   loading = false;
 }
@@ -786,6 +793,9 @@ function renderDates(){
   sel.innerHTML = `<option value="${D.date}">${dstr(D.date)}${dateSuffix()}</option>` +
     HIST.filter(d => +d !== +D.date).map(d => `<option value="${d}">${dstr(+d)}</option>`).join("");
   sel.value = cur;
+  const one = HIST.filter(d => +d !== +D.date).length === 0;
+  sel.title = one ? "只有当天一版快照（前几日样本不足未生成），收盘构建后会恢复多日回看" : ("页面数据构建于 " + (D.built || "—"));
+  sel.style.opacity = one ? ".55" : "";
 }
 
 const mk = D.market || {};

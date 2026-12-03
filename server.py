@@ -132,8 +132,14 @@ def to_row(r):
 def get_targets(n: int):
     rows = []
     for page in range(1, 80):
-        txt = S._get("https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/"
-                     f"Market_Center.getHQNodeData?page={page}&num=100&sort=symbol&asc=1&node=hs_a")
+        url = ("https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/"
+               f"Market_Center.getHQNodeData?page={page}&num=100&sort=symbol&asc=1&node=hs_a")
+        txt = ""
+        for k in range(3):                      # 单页失败重试，别因为一次限流把整张表截断
+            txt = S._get(url, retry=2)
+            if txt and txt.strip() != "null":
+                break
+            time.sleep(0.4 * (k + 1))
         if not txt or txt.strip() == "null":
             break
         try:
@@ -146,7 +152,16 @@ def get_targets(n: int):
         if len(rows) >= n * 2 + 200:
             break
     df = pd.DataFrame(rows)
+    if len(df) < n * 0.5:                       # 分页被限流截断：改用全量列表兜底
+        try:
+            u = S.get_universe()
+            if u is not None and not u.empty:
+                df = u
+        except Exception:
+            pass
     for c in ["trade", "amount", "mktcap", "nmc", "per", "pb", "turnoverratio", "changepercent"]:
+        if c not in df.columns:
+            continue
         df[c] = pd.to_numeric(df[c], errors="coerce")
     df = df[df["trade"] > 0]
     df = df[~df["name"].astype(str).str.contains("ST")]
